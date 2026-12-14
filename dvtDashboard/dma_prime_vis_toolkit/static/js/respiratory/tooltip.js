@@ -1066,10 +1066,21 @@ export function drawTooltip(
     });
     for (let index = 1; index < coordinates.length; index += 1) {
       if (coordinates[index - 1] && coordinates[index]) {
+        const start = coordinates[index - 1];
+        const end = coordinates[index];
+        const dx = end.x - start.x;
+        const dy = end.y - start.y;
+        // Segment geometry stays fixed until the chart is redrawn.
         sampleLineSegments.push({
           name: lineKey,
-          start: coordinates[index - 1],
-          end: coordinates[index],
+          start,
+          dx,
+          dy,
+          lengthSquared: dx * dx + dy * dy,
+          minX: Math.min(start.x, end.x),
+          maxX: Math.max(start.x, end.x),
+          minY: Math.min(start.y, end.y),
+          maxY: Math.max(start.y, end.y),
         });
       }
     }
@@ -1569,10 +1580,12 @@ function getNearestSampleLine(segments, mouseX, mouseY, maxDistance) {
   let nearestName = null;
   let nearestDistanceSquared = maxDistance * maxDistance;
 
-  for (const { name, start, end } of segments) {
-    const dx = end.x - start.x;
-    const dy = end.y - start.y;
-    const lengthSquared = dx * dx + dy * dy;
+  for (const { name, start, dx, dy, lengthSquared, minX, maxX, minY, maxY } of segments) {
+    // A pointer outside the expanded bounds cannot be close enough to the line.
+    if (
+      mouseX < minX - maxDistance || mouseX > maxX + maxDistance ||
+      mouseY < minY - maxDistance || mouseY > maxY + maxDistance
+    ) continue;
     const position = lengthSquared
       ? Math.max(0, Math.min(1, ((mouseX - start.x) * dx + (mouseY - start.y) * dy) / lengthSquared))
       : 0;

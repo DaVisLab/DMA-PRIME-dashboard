@@ -646,7 +646,11 @@ function setupGridTooltip(ttpDiv, redraw = false) {
 }
 
 function sortGridItems() {
+  // Sorting compares each feature repeatedly; reuse its current value for this sort.
+  const sortableValues = new Map();
   const getSortableValue = (feature) => {
+    if (sortableValues.has(feature)) return sortableValues.get(feature);
+
     const value = getCurDateValueFromFeature(
       feature,
       gridPopulationSelector.value,
@@ -656,7 +660,9 @@ function sortGridItems() {
     );
 
     const sortableValue = Array.isArray(value) ? value.at(-1) : value;
-    return Number.isFinite(sortableValue) ? sortableValue : -1;
+    const result = Number.isFinite(sortableValue) ? sortableValue : -1;
+    sortableValues.set(feature, result);
+    return result;
   };
 
   switch (gridSort.value) {

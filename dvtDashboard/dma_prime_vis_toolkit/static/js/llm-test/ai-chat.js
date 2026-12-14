@@ -14,7 +14,6 @@ const chatHistory = [];
 const viewLabels = {
   respiratory: "Respiratory View",
   "outbreak-detection": "Outbreak View",
-  kg: "KG View",
 };
 
 function setOpen(isOpen) {

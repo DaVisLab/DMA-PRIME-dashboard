@@ -225,26 +225,7 @@ function getTimelineVisualAnchors(
     });
 }
 
-export function getTimelineVisualRatioFromIndex(
-  dates,
-  index,
-  splitDate,
-  splitRatio = TIMELINE_CURRENT_DATE_RATIO,
-  terminalCount = TIMELINE_TERMINAL_DATE_COUNT,
-) {
-  const timelineDates = Array.isArray(dates) ? dates : [];
-
-  if (timelineDates.length <= 1) return 0;
-
-  const lastIndex = timelineDates.length - 1;
-  const boundedIndex = clamp(Math.round(index), 0, lastIndex);
-  const anchors = getTimelineVisualAnchors(
-    timelineDates,
-    splitDate,
-    splitRatio,
-    terminalCount,
-  );
-
+function getTimelineVisualRatioFromAnchors(boundedIndex, anchors) {
   for (let anchorIndex = 0; anchorIndex < anchors.length - 1; anchorIndex++) {
     const startAnchor = anchors[anchorIndex];
     const endAnchor = anchors[anchorIndex + 1];
@@ -266,6 +247,29 @@ export function getTimelineVisualRatioFromIndex(
   }
 
   return anchors.at(-1).ratio;
+}
+
+export function getTimelineVisualRatioFromIndex(
+  dates,
+  index,
+  splitDate,
+  splitRatio = TIMELINE_CURRENT_DATE_RATIO,
+  terminalCount = TIMELINE_TERMINAL_DATE_COUNT,
+) {
+  const timelineDates = Array.isArray(dates) ? dates : [];
+
+  if (timelineDates.length <= 1) return 0;
+
+  const lastIndex = timelineDates.length - 1;
+  const boundedIndex = clamp(Math.round(index), 0, lastIndex);
+  const anchors = getTimelineVisualAnchors(
+    timelineDates,
+    splitDate,
+    splitRatio,
+    terminalCount,
+  );
+
+  return getTimelineVisualRatioFromAnchors(boundedIndex, anchors);
 }
 
 export function getTimelineVisualPositionFromIndex(
@@ -299,18 +303,19 @@ export function getNearestTimelineIndexFromVisualRatio(
   if (timelineDates.length <= 1) return 0;
 
   const boundedRatio = clamp(Number(visualRatio) || 0, 0, 1);
+  // All candidate dates share the same anchors; calculate them only once.
+  const anchors = getTimelineVisualAnchors(
+    timelineDates,
+    splitDate,
+    splitRatio,
+    terminalCount,
+  );
   let nearestIndex = 0;
   let nearestDistance = Infinity;
 
   timelineDates.forEach((_, index) => {
     const distance = Math.abs(
-      getTimelineVisualRatioFromIndex(
-        timelineDates,
-        index,
-        splitDate,
-        splitRatio,
-        terminalCount,
-      ) - boundedRatio,
+      getTimelineVisualRatioFromAnchors(index, anchors) - boundedRatio,
     );
 
     if (distance < nearestDistance) {

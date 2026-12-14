@@ -293,12 +293,9 @@ options %}
   set{{panel.name}}Panel()
 </script>
 
+<!-- This module imports and initializes map.js once. -->
 <script
-  src="{{ url_for('static', filename='js/outbreak-detection/map.js') }}?v=tooltip-label-cleanup-1"
-  type="module"
-></script>
-<script
-  src="{{ url_for('static', filename='js/outbreak-detection/map-interactions.js') }}?v=tooltip-label-cleanup-1"
+  src="{{ url_for('static', filename='js/outbreak-detection/map-interactions.js') }}?v=outbreak-render-1"
   type="module"
 ></script>
 

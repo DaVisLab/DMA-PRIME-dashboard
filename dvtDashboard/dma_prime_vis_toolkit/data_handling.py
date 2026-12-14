@@ -1,4 +1,5 @@
 import functools
+import gzip
 import os
 import shutil
 from datetime import datetime
@@ -226,7 +227,23 @@ def get_state_disease_hospitalizations(
         "other_infectious_diseases",
         "encrypt_key.bin",
     )
-    return decrypt(file, decrypt_key)
+    response = current_app.make_response(decrypt(file, decrypt_key))
+    # Negotiate compression per request without caching authenticated data.
+    response.vary.add("Accept-Encoding")
+    encodings = request.accept_encodings
+    gzip_quality = encodings.quality("gzip")
+    identity_quality = next(
+        (quality for name, quality in encodings if name.lower() == "identity"),
+        None,
+    )
+    if (
+        response.is_json
+        and gzip_quality > 0
+        and (identity_quality is None or gzip_quality >= identity_quality)
+    ):
+        response.set_data(gzip.compress(response.get_data(), compresslevel=1))
+        response.headers["Content-Encoding"] = "gzip"
+    return response
 
 
 @bp.route("/waste-water/<site>", methods=["GET"])

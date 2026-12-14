@@ -5,6 +5,19 @@ var mobileHealthClinics = [
 
 let dataVersion = 0
 
+// Boundaries are bundled map assets; reuse each successful request across redraws.
+const mapBoundaryRequests = new Map();
+function getMapBoundary(geographicUnit) {
+  if (!mapBoundaryRequests.has(geographicUnit)) {
+    const request = d3.json(`/data/map/${geographicUnit}`).catch((error) => {
+      mapBoundaryRequests.delete(geographicUnit);
+      throw error;
+    });
+    mapBoundaryRequests.set(geographicUnit, request);
+  }
+  return mapBoundaryRequests.get(geographicUnit);
+}
+
 const deckgl = new DeckGL({
     container: document.getElementById("map-div"),
     mapStyle: 'https://basemaps.cartocdn.com/gl/positron-nolabels-gl-style/style.json',
@@ -26,7 +39,7 @@ function redraw(highlightIndex=-1) {
     new GeoJsonLayer({
       id: 'state_outline',
       pickable: false,
-      data: d3.json('/data/map/state'),
+      data: getMapBoundary('state'),
       stroked: true,
       filled: false,
       lineWidthMinPixels: 2,
@@ -36,7 +49,7 @@ function redraw(highlightIndex=-1) {
     new GeoJsonLayer({
       id: 'county_outline',
       pickable: false,
-      data: d3.json('/data/map/county'),
+      data: getMapBoundary('county'),
       stroked: true,
       filled: false,
       lineWidthMinPixels: 1,

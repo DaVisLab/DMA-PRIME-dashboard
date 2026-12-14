@@ -437,19 +437,19 @@ function redraw() {
 function getColor(feature) {
   // —— 1) Percent Difference Mode ——
   if (mapRateSwitch.value === "percent") {
-    // If no diseases selected OR both thisWeek/lastWeek are NaN → grey
-    if (
-      selectedItems.diseases.length === 0 ||
-      (isNaN(getLatestDatum(feature, mapTimeSwitch.value).data) &&
-        isNaN(getLastWeekDatum(feature, mapTimeSwitch.value).data))
-    ) {
+    if (selectedItems.diseases.length === 0) {
       const u = d3.rgb(unknownColor);
       return [u.r, u.g, u.b];
     }
 
-    // Otherwise calculate % change as before:
+    // Each aggregate is needed for both the missing-data check and the color.
     const thisWeek = getLatestDatum(feature, mapTimeSwitch.value).data;
     const lastWeek = getLastWeekDatum(feature, mapTimeSwitch.value).data;
+    if (isNaN(thisWeek) && isNaN(lastWeek)) {
+      const u = d3.rgb(unknownColor);
+      return [u.r, u.g, u.b];
+    }
+
     let colorObj;
 
     // only compute % change if lastWeek is a valid non-zero number

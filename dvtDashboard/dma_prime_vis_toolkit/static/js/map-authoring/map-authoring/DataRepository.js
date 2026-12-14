@@ -69,10 +69,17 @@ export async function applyDatasetToGeojson(
 ) {
   const normalizedLevel = normalizeLevel(level);
   const variable = getDataVariableById(variableId);
+  // The available disease variables are shared by every feature in this join.
+  const diseaseVariables = DATA_VARIABLES.filter(
+    (dataVariable) => dataVariable.id !== ALL_DISEASES_VARIABLE_ID,
+  );
 
   geojson.features.forEach((feature) => {
     normalizeOutbreakFeature(feature, normalizedLevel);
-    const valuesByDisease = getLatestValuesByDisease(feature.properties.data);
+    const valuesByDisease = getLatestValuesByDisease(
+      feature.properties.data,
+      diseaseVariables,
+    );
     const selectedValue = valuesByDisease[variable.id] ?? null;
 
     DATA_VARIABLES.forEach((dataVariable) => {
@@ -171,10 +178,7 @@ function normalizeDiseaseMetadata() {
     .filter(Boolean);
 }
 
-function getLatestValuesByDisease(data = {}) {
-  const diseaseVariables = DATA_VARIABLES.filter(
-    (variable) => variable.id !== ALL_DISEASES_VARIABLE_ID,
-  );
+function getLatestValuesByDisease(data = {}, diseaseVariables) {
   const values = {};
 
   diseaseVariables.forEach((variable) => {

@@ -16,18 +16,47 @@ export {
 };
 
 var regionData, stateFeature;
-const countyLevelDataPromise = (async () => {
-  return await d3.json(
-    `/data/outbreak-detection/county/encounters?data_version=${metadata.data_version}&_=${Math.random()}`,
-  );
-})();
+let latestDataRequest = 0;
 
-const countyLevelData = await countyLevelDataPromise;
+function requestOutbreakData(region, outcome, dataVersion) {
+  return d3.json(
+    `/data/outbreak-detection/${region}/${outcome}?data_version=${dataVersion}&${parseInt(
+      Math.random() * 9999999999,
+    )}`,
+  );
+}
+
+// Start the initial data request while independent map assets are loading.
+// Resolve failures into a result so an early rejection never goes unhandled.
+const initialDataSelection = {
+  region: mapRegionSelector.value || mapRegionSelector.getAttribute("value"),
+  outcome: mapOutcomeVariableSelector.value || mapOutcomeVariableSelector.getAttribute("value"),
+  dataVersion: metadata.data_version,
+};
+let initialDataRequest = initialDataSelection.region && initialDataSelection.outcome
+  ? {
+      ...initialDataSelection,
+      promise: requestOutbreakData(
+        initialDataSelection.region,
+        initialDataSelection.outcome,
+        initialDataSelection.dataVersion,
+      ).then((data) => ({ ok: true, data }), (error) => ({ ok: false, error })),
+    }
+  : null;
+
+// These independent assets can load together before the first map render.
+const [countyLevelData, facilityData, iconMapping] = await Promise.all([
+  d3.json(
+    `/data/outbreak-detection/county/encounters?data_version=${metadata.data_version}&_=${Math.random()}`,
+  ),
+  d3.csv("/data/health-care-facility"),
+  d3.json("/static/assets/Icons/icon-pack.json"),
+]);
 
 var icons = {
-  data: await d3.csv("/data/health-care-facility"),
+  data: facilityData,
   iconAtlas: "/static/assets/Icons/icon-pack.png",
-  iconMapping: await d3.json("/static/assets/Icons/icon-pack.json"),
+  iconMapping,
 };
 
 var selectedItems = {
@@ -88,16 +117,36 @@ let countRateColorMap = d3
   .unknown(unknownColor)
   .nice();
 
+function getLastAggregatedDataValue(feature, timeFrame) {
+  const diseases = selectedItems.diseases;
+  if (!diseases.length) return undefined;
+
+  const series = Object.entries(feature.properties.data)
+    .filter(([disease, data]) => diseases.includes(disease) && data[timeFrame].length > 0)
+    .map(([_, data]) => data[timeFrame]);
+  if (!series.length) return undefined;
+
+  // Match getData's accumulation order and array-extension behavior without
+  // constructing every historical point when only the last one is needed.
+  const lastIndex = Math.max(...series.map((values) => values.length)) - 1;
+  let value = lastIndex < series[0].length ? 0 : undefined;
+  for (const values of series) {
+    if (lastIndex < values.length) value += values[lastIndex];
+  }
+  return mapRateSwitch.value === "rate"
+    ? (parseFloat(value) / feature.properties.population) * 1000.0
+    : value;
+}
+
 function createCountRateChoropleth(data) {
   // 1) For every polygon (except "state"), grab its latest value (or 0):
   let arr;
 
   if (mapRegionSelector.value != "state") {
     arr = data.features.map((feature) => {
-      const thisDt = getData(feature, mapTimeSwitch.value);
-      return thisDt.data.length > 0 && feature.properties.identifier !== "state"
-        ? thisDt.data.at(-1)
-        : 0;
+      if (feature.properties.identifier === "state") return 0;
+      const value = getLastAggregatedDataValue(feature, mapTimeSwitch.value);
+      return value === undefined ? 0 : value;
     });
   } else {
     arr = getData(data.features[0], mapTimeSwitch.value).data;
@@ -188,12 +237,12 @@ styleSheet.insertRule(
 document.adoptedStyleSheets = [styleSheet];
 changeDataColumn();
 
-function redraw() {
-  // 1) Recompute the Count/Rate color scale from the actual data:
-  createCountRateChoropleth(regionData);
-
-  // 2) Now redraw the legend (which will use that updated color scale)
-  drawLegend();
+function redraw(recalculateScale = true) {
+  // Hover changes only the outline, so the existing scale and legend remain valid.
+  if (recalculateScale) {
+    createCountRateChoropleth(regionData);
+    drawLegend();
+  }
 
   const strokeColor =
     mapRegionSelector.value == "zcta" ? [184, 184, 184] : [64, 64, 64];
@@ -390,19 +439,19 @@ function redraw() {
 function getColor(feature) {
   // —— 1) Percent Difference Mode ——
   if (mapRateSwitch.value === "percent") {
-    // If no diseases selected OR both thisWeek/lastWeek are NaN → grey
-    if (
-      selectedItems.diseases.length === 0 ||
-      (isNaN(getLatestDatum(feature, mapTimeSwitch.value).data) &&
-        isNaN(getLastWeekDatum(feature, mapTimeSwitch.value).data))
-    ) {
+    if (selectedItems.diseases.length === 0) {
       const u = d3.rgb(unknownColor);
       return [u.r, u.g, u.b];
     }
 
-    // Otherwise calculate % change as before:
+    // Each aggregate is needed for both the missing-data check and the color.
     const thisWeek = getLatestDatum(feature, mapTimeSwitch.value).data;
     const lastWeek = getLastWeekDatum(feature, mapTimeSwitch.value).data;
+    if (isNaN(thisWeek) && isNaN(lastWeek)) {
+      const u = d3.rgb(unknownColor);
+      return [u.r, u.g, u.b];
+    }
+
     let colorObj;
 
     // only compute % change if lastWeek is a valid non-zero number
@@ -1066,7 +1115,7 @@ function setHoverRegion(feature) {
   }
 
   selectedItems.hoverRegion = feature;
-  redraw();
+  redraw(false);
 }
 
 function positionSimpleGeoTooltip(tooltip, info) {
@@ -1123,6 +1172,8 @@ function showSimpleGeoTooltip(info) {
 }
 
 function drawAggregation() {
+  // Resize events may arrive before the initial data request finishes.
+  if (!stateFeature || !regionData) return;
   var diseases = selectedItems.diseases;
 
   if (diseases.length > 0) {
@@ -1532,6 +1583,7 @@ function drawLargeTooltip(dataObject) {
 }
 
 function drawLargeAggregation() {
+  if (!stateFeature || !regionData) return;
   const timeFrame = mapTimeSwitch.value;
   var thisData = getData(stateFeature, timeFrame);
 
@@ -1558,13 +1610,40 @@ async function changeDataColumn() {
   d3.select("#map-loading-div").style("visibility", "visible");
   d3.selectAll("#map-loading-div circle").classed("animate", true);
 
-  regionData = await d3.json(
-    `/data/outbreak-detection/${mapRegionSelector.value}/${
-      mapOutcomeVariableSelector.value
-    }?data_version=${metadata.data_version}&${parseInt(
-      Math.random() * 9999999999,
-    )}`,
-  );
+  const requestId = ++latestDataRequest;
+  const region = mapRegionSelector.value;
+  const outcome = mapOutcomeVariableSelector.value;
+  const dataVersion = metadata.data_version;
+  const isCurrentRequest = () => requestId === latestDataRequest &&
+    region === mapRegionSelector.value &&
+    outcome === mapOutcomeVariableSelector.value &&
+    dataVersion === metadata.data_version;
+  // The prefetch is only eligible for the first request and matching controls.
+  const prefetch = initialDataRequest;
+  initialDataRequest = null;
+
+  let requestedData;
+  try {
+    if (
+      prefetch && prefetch.region === region && prefetch.outcome === outcome &&
+      prefetch.dataVersion === dataVersion
+    ) {
+      const result = await prefetch.promise;
+      if (!isCurrentRequest()) return;
+      // Retry through the normal path if the speculative request failed.
+      requestedData = !result.ok
+        ? await requestOutbreakData(region, outcome, dataVersion)
+        : result.data;
+    } else {
+      requestedData = await requestOutbreakData(region, outcome, dataVersion);
+    }
+  } catch (error) {
+    if (isCurrentRequest()) throw error;
+    return;
+  }
+  // A slower response must never replace a newer control selection.
+  if (!isCurrentRequest()) return;
+  regionData = requestedData;
 
   stateFeature = regionData.features.find(
     (d) => d.properties.identifier == "state",

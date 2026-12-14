@@ -1,7 +1,6 @@
 from base64 import b64decode
 from io import StringIO
 import json
-import pickle
 from pathlib import Path
 import datetime
 
@@ -113,9 +112,3 @@ def replace_date_in_file(file_path, old_value, new_value):
 
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(content)
-
-
-def load_pickle(path):
-    """Load trusted, bundled pickle assets such as the predefined knowledge graph."""
-    with open(path, "rb") as f:
-        return pickle.load(f)

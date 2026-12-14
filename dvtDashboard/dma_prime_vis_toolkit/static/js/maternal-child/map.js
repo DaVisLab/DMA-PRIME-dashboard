@@ -501,11 +501,11 @@ function ensureMapContainerPosition() {
 
 function getLegendEntries(data) {
   const colorOrder = {
-    "#BDBDBD": 0, // 회색
+    "#BDBDBD": 0, // Gray
     "#FEE5D9": 1,
     "#FCBBA1": 2,
     "#FB6A4A": 3,
-    "#CB181D": 4, // 가장 진한 빨강
+    "#CB181D": 4, // Darkest red
   };
 
   const entriesByGroup = new Map();

@@ -914,7 +914,7 @@ if (timeAnimationSlider) {
   timeAnimationSlider.addEventListener("change", updateDotsFromSlider);
 }
 
-function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
+function drawingSmallMultipleUnit(svg, data, sharedYDomain = null, timelineContext = null) {
   svg
     .attr("id", `small-multiple-${data.id}`)
     .attr("class", `small-multiple-unit small-multiple-item-${data.id}`)
@@ -990,12 +990,16 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
     .scaleLinear()
     .domain([0, processed.length - 1])
     .range([chartX, chartX + chartWidth]);
-  const sharedTimeline = data.samples?.length && window.respiratoryTimelineDates?.length
-    ? window.respiratoryTimelineDates
+  const sharedTimeline = data.samples?.length && timelineContext?.dates?.length
+    ? timelineContext.dates
     : null;
-  const sharedIndexByDate = sharedTimeline
-    ? new Map(sharedTimeline.map((date, index) => [getDateKey(date), index]))
-    : null;
+  if (sharedTimeline && !timelineContext.indexByDate) {
+    // All sample charts in this render use the same timeline and date index.
+    timelineContext.indexByDate = new Map(
+      sharedTimeline.map((date, index) => [getDateKey(date), index]),
+    );
+  }
+  const sharedIndexByDate = sharedTimeline ? timelineContext.indexByDate : null;
   const calculateXPosition = (index) => {
     if (!data.dates?.length || data.dates.length !== processed.length) {
       return x(index);
@@ -1153,6 +1157,7 @@ function drawingSmallMultiples(dataBySpace) {
     getSmallMultipleYScaleMode() === "shared"
       ? getSharedYDomain(dataBySpace)
       : null;
+  const timelineContext = { dates: window.respiratoryTimelineDates, indexByDate: null };
 
   for (const data of dataBySpace) {
     const svgUnitContainer = d3
@@ -1178,7 +1183,7 @@ function drawingSmallMultiples(dataBySpace) {
       .attr("width", unitWidth)
       .attr("overflow", "visible");
 
-    drawingSmallMultipleUnit(svg, data, sharedYDomain);
+    drawingSmallMultipleUnit(svg, data, sharedYDomain, timelineContext);
   }
 }
 

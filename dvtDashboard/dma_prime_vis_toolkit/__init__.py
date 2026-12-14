@@ -12,13 +12,13 @@ from flask_bcrypt import Bcrypt
 
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from .utility import decrypt, get_data_version_from_request, load_pickle
+from .utility import decrypt, get_data_version_from_request
 from .authenticate import login_manager
 from .admin import admin_required
 from .database import User
 from .data_handling import get_data_date, data_approver_required
 from .maternal_child_dataHander import bp as maternal_child_data_bp
-from .maternal_child_dataHander import get_maternal_child_data_conditions, get_years_for_condition, get_metrics_for_condition
+from .maternal_child_dataHander import get_maternal_child_data_conditions, get_years_and_metrics_for_condition
 
 # ensure the authenticate module itself is available for blueprint registration
 from . import authenticate
@@ -205,8 +205,6 @@ def create_app(development=False, dataDir=None):
     from . import KG_recommendation
 
     app.register_blueprint(KG_recommendation.bp)
-    kg_path = os.path.join(app.static_folder, "assets", "kg_test_covid.pkl")
-    app.predefined_kg = load_pickle(kg_path)
 
     from . import admin
 
@@ -484,32 +482,11 @@ def create_app(development=False, dataDir=None):
         panels = [
             {"name": "main", "displayName": "DMA-PRIME"},
             # {
-            #     "name": "outbreak-detection",
-            #     "displayName": "Outbreak Detection",
-            #     # 'active': True,
-            #     "html": "outbreak-detection/outbreak-detection-panel_dy.html",
-            # },
-            # {
             #     "name": "riskindex-assessment",
             #     "displayName": "Risk Index Assessment",
             #     # 'active': True,
             #     "html": "outbreak-detection/riskindex-analysis.html",
             # },
-           
-        #    {
-        #         "name": "outbreak-exploration2",
-        #         "displayName": "Test Interface2",
-        #         "active": True,
-        #         "html": "outbreak-detection/test-page.html",
-        #     },
-        #      {
-        #         "name": "outbreak-kg",
-        #         "displayName": "KG Interface",
-        #         # "active": True,
-        #         # "html": "outbreak-detection/riskindex-analysis.html",
-        #         "html": "outbreak-detection/kg-test-page.html",
-        #     },
-
             {
                 "name": "map",
                 "displayName": "Map View",
@@ -546,24 +523,11 @@ def create_app(development=False, dataDir=None):
             #     # 'active': True,
             #     "html": "outbreak-detection/riskindex-analysis.html",
             # },
-        #    {
-        #         "name": "outbreak-exploration2",
-        #         "displayName": "Test Interface2",
-        #         "active": True,
-        #         "html": "outbreak-detection/test-page.html",
-        #     }, 
             {
                 "name": "outbreak-map",
                 "displayName": "Outbreak View",
                 # "active": True,
                 "html": "llm-test/outbreak-detection-map-panel.html",
-            },
-             {
-                "name": "outbreak-kg",
-                "displayName": "KG View",
-                # "active": True,
-                # "html": "outbreak-detection/riskindex-analysis.html",
-                "html": "llm-test/kg-test-page.html",
             },
         ]
         return render_template(
@@ -597,13 +561,15 @@ def create_app(development=False, dataDir=None):
     def maternal_child():
         data_conditions = get_maternal_child_data_conditions()
         default_condition = data_conditions[0] if data_conditions else None
-        data_years_by_condition = {
-            condition: get_years_for_condition(condition)
+        condition_metadata = {
+            condition: get_years_and_metrics_for_condition(condition)
             for condition in data_conditions
         }
+        data_years_by_condition = {
+            condition: years for condition, (years, _) in condition_metadata.items()
+        }
         data_metrics_by_condition = {
-            condition: get_metrics_for_condition(condition)
-            for condition in data_conditions
+            condition: metrics for condition, (_, metrics) in condition_metadata.items()
         }
         data_years = (
             data_years_by_condition.get(default_condition, [])

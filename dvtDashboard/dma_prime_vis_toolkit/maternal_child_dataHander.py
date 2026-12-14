@@ -56,6 +56,10 @@ def get_metrics_for_condition(condition):
     with open(condition_file, "r") as f:
         data = json.load(f)
 
+    return _get_metrics_from_data(data)
+
+
+def _get_metrics_from_data(data):
     if not data:
         return []
 
@@ -74,6 +78,18 @@ def get_metrics_for_condition(condition):
     ]
 
     return metrics
+
+
+def get_years_and_metrics_for_condition(condition):
+    condition_file = os.path.join(get_maternal_child_data_path(), f"{condition}.json")
+    if not os.path.exists(condition_file):
+        return [], []
+
+    # Both selectors use the same file; parse it once for this page request.
+    with open(condition_file, "r") as f:
+        data = json.load(f)
+
+    return sorted(data.keys(), key=int), _get_metrics_from_data(data)
 
 @bp.route("/<condition>/<measure>/<year>", methods=["GET"])
 @bp.route("/get_maternal_child_data/<condition>/<measure>/<year>", methods=["GET"])
