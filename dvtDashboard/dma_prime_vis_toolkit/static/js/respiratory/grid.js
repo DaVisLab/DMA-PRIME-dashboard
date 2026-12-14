@@ -91,16 +91,21 @@ var regionData = await call_data(
   metadata.data_version,
 );
 
+let latestGridDataRequest = 0;
+
 await updateGrid(true);
 
 async function updateData() {
   applyGridControlState(getGridControlState());
 
-  regionData = await call_data(
+  const requestId = ++latestGridDataRequest;
+  const requestedData = await call_data(
     gridGeographicUnitSelector.value,
     gridDiseaseSelector.value,
     metadata.data_version,
   );
+  if (requestId !== latestGridDataRequest) return false;
+  regionData = requestedData;
 
   if (gridGeographicUnitSelector.value == "facility") {
     const facilityUnitSelected = document.querySelector(
@@ -305,7 +310,7 @@ async function updateGrid(fetchData = true) {
   controlDependencyTestOnGridView();
   // idk
   if (fetchData == true) {
-    await updateData();
+    if (await updateData() === false) return;
   }
 
   // redo summary text

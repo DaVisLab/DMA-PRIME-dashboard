@@ -28,6 +28,11 @@ import {
   setGridFacilityUnitSelectorValue,
   setGridTypeSwitchValue,
 } from "/static/js/respiratory/grid-interactions.js";
+import {
+  findCountyByLatLon,
+  findRegionByLatLon,
+  findZctaByLatLon,
+} from "/static/js/helper.js";
 import { getRespiratoryModelDataSrc } from "/static/js/respiratory/utils/controlState_utils.js";
 
 const MAP_CENTER = [-81, 33.65];
@@ -160,23 +165,51 @@ function openModelExploration(dataObject) {
   );
 }
 
+function ensurePopupActionRow(popupContentNode) {
+  let actionRow = popupContentNode.querySelector(".map-tooltip-actions");
+
+  if (!actionRow) {
+    actionRow = document.createElement("div");
+    actionRow.className = "map-tooltip-actions";
+    popupContentNode.prepend(actionRow);
+  }
+
+  return d3.select(actionRow);
+}
+
 function ensurePopupButtons(dataObject) {
-  const popupContent = d3.select("div.maplibregl-popup-content");
+  const popupContentNode = getPopupContentElement();
+
+  if (!popupContentNode) return;
+
+  const actionRow = ensurePopupActionRow(popupContentNode);
   prefetchModelExploration(dataObject);
 
-  if (popupContent.select(".expand-icon-button").empty()) {
-    popupContent
+  if (actionRow.select(".model-exploration-icon-button").empty()) {
+    actionRow
+      .append("sl-icon-button")
+      .attr("class", "model-exploration-icon-button")
+      .attr("name", "info-circle")
+      .attr("aria-label", "Open model exploration")
+      .attr("label", "Open model exploration")
+      .attr("title", "Open model exploration")
+      .on("click", () => {
+        openModelExploration(dataObject);
+      })
+      .on("pointerenter focus", () => {
+        prefetchModelExploration(dataObject);
+      });
+  }
+
+  if (actionRow.select(".expand-icon-button").empty()) {
+    actionRow
       .append("sl-icon-button")
       .attr("class", "expand-icon-button")
       .attr("name", "zoom-in")
-      .style("position", "absolute")
-      .style("font-size", "1rem")
-      .style("right", "18px")
-      .style("top", "0px")
-      .style("color", "black")
-      .style("cursor", "pointer")
+      .attr("aria-label", "Expand tooltip")
+      .attr("label", "Expand tooltip")
+      .attr("title", "Expand tooltip")
       .on("click", () => {
-        // d3.select("#expand-tooltip-btn")
         const el = document.getElementById("expand-tooltip-btn");
 
         if (el) {
@@ -185,23 +218,114 @@ function ensurePopupButtons(dataObject) {
       });
   }
 
-  if (popupContent.select(".model-exploration-icon-button").empty()) {
-    popupContent
-      .append("sl-icon-button")
-      .attr("class", "model-exploration-icon-button")
-      .attr("name", "info-circle")
-      .style("position", "absolute")
-      .style("font-size", "1rem")
-      .style("right", "40px")
-      .style("top", "0px")
-      .style("color", "black")
-      .style("cursor", "pointer")
-      .on("pointerenter focus", () => {
-        prefetchModelExploration(dataObject);
-      })
-      .on("click", () => {
-        openModelExploration(dataObject);
-      });
+  const closeButton = popupContentNode.querySelector(
+    ".maplibregl-popup-close-button, .mapboxgl-popup-close-button",
+  );
+
+  if (closeButton && closeButton.parentElement !== actionRow.node()) {
+    actionRow.node().appendChild(closeButton);
+  }
+}
+
+function getFeatureLatLon(dataObject, fallbackCoordinates) {
+  const lat = Number(dataObject?.properties?.INTPTLAT);
+  const lon = Number(dataObject?.properties?.INTPTLON);
+
+  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    return { lat, lon };
+  }
+
+  if (
+    dataObject?.geometry?.type === "Point" &&
+    Array.isArray(dataObject.geometry.coordinates)
+  ) {
+    const [geometryLon, geometryLat] =
+      dataObject.geometry.coordinates.map(Number);
+
+    if (Number.isFinite(geometryLat) && Number.isFinite(geometryLon)) {
+      return { lat: geometryLat, lon: geometryLon };
+    }
+  }
+
+  if (Array.isArray(fallbackCoordinates)) {
+    const [fallbackLon, fallbackLat] = fallbackCoordinates.map(Number);
+
+    if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
+      return { lat: fallbackLat, lon: fallbackLon };
+    }
+  }
+
+  const fallbackLat = Number(fallbackCoordinates?.lat);
+  const fallbackLon = Number(
+    fallbackCoordinates?.lng ?? fallbackCoordinates?.lon,
+  );
+
+  if (Number.isFinite(fallbackLat) && Number.isFinite(fallbackLon)) {
+    return { lat: fallbackLat, lon: fallbackLon };
+  }
+
+  return null;
+}
+
+function setFacilityLocationLookupContent(selection, content) {
+  selection.html("");
+  selection.append("div").attr("class", "facility-location-label").text(
+    "location lookup",
+  );
+  selection.append("div").attr("class", "facility-location-values").html(content);
+}
+
+async function updateFacilityLocationLookup(dataObject, coordinates) {
+  const lookup = d3.select("#map-tooltip-div .facility-location-lookup");
+
+  if (mapGeographicUnitSelector.value !== "facility" || lookup.empty()) return;
+
+  const selectedFeatureId = dataObject?.properties?.id;
+  const point = getFeatureLatLon(dataObject, coordinates);
+
+  if (!point) {
+    setFacilityLocationLookupContent(
+      lookup,
+      "ZCTA: unknown · County: unknown · Region: unknown",
+    );
+    return;
+  }
+
+  setFacilityLocationLookupContent(lookup, "Finding containing areas...");
+
+  try {
+    const [zcta, county, region] = await Promise.all([
+      findZctaByLatLon(point.lat, point.lon),
+      findCountyByLatLon(point.lat, point.lon),
+      findRegionByLatLon(point.lat, point.lon),
+    ]);
+
+    const latestLookup = d3.select("#map-tooltip-div .facility-location-lookup");
+    const stillSelected =
+      selectedItems.feature?.properties?.id === selectedFeatureId;
+
+    if (!stillSelected || latestLookup.empty()) return;
+
+    setFacilityLocationLookupContent(
+      latestLookup,
+      `ZCTA: ${zcta || "unknown"} · County: ${county || "unknown"} · Region: ${
+        region || "unknown"
+      }`,
+    );
+  } catch (error) {
+    const latestLookup = d3.select("#map-tooltip-div .facility-location-lookup");
+
+    if (
+      selectedItems.feature?.properties?.id !== selectedFeatureId ||
+      latestLookup.empty()
+    ) {
+      return;
+    }
+
+    setFacilityLocationLookupContent(
+      latestLookup,
+      "ZCTA: unavailable · County: unavailable · Region: unavailable",
+    );
   }
 }
 
@@ -210,7 +334,12 @@ function clamp(value, min, max) {
 }
 
 function getPopupContentElement() {
-  return popup.getElement()?.querySelector(".maplibregl-popup-content") || null;
+  return (
+    popup
+      .getElement()
+      ?.querySelector(".maplibregl-popup-content, .mapboxgl-popup-content") ||
+    null
+  );
 }
 
 function getPopupTipElement() {
@@ -476,8 +605,6 @@ export function showMapTooltip(dataObject) {
 
   selectedItems.feature = dataObject;
 
-  console.log(dataObject)
-
   const bounds = getBoundsOfCoords(dataObject.geometry.coordinates);
 
   map.fitBounds(bounds, {
@@ -507,6 +634,7 @@ export function showMapTooltip(dataObject) {
           <div class="tooltip-legend"></div>
           <div class="tooltip-options"></div>
         </div>
+        <div class="facility-location-lookup"></div>
       </div>
     `);
 
@@ -550,6 +678,7 @@ export function showMapTooltip(dataObject) {
   });
 
   ensurePopupButtons(dataObject);
+  updateFacilityLocationLookup(dataObject, coordinates);
   attachPopupDragBehavior(coordinates);
 
   dataVersion++;

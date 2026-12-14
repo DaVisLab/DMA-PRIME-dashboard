@@ -104,6 +104,19 @@ function getValueOfInterest(
   return vals;
 }
 
+function getValueSeriesByType(featureData, allowImputations, population) {
+  return {
+    count: getValueOfInterest("count", featureData, allowImputations, population),
+    rate: getValueOfInterest("rate", featureData, allowImputations, population),
+    percentDifference: getValueOfInterest(
+      "percentDifference",
+      featureData,
+      allowImputations,
+      population,
+    ),
+  };
+}
+
 function getFeatureDisplayInfo(featureProperties, spatialResolution) {
   if (spatialResolution === "state") {
     return { id: featureProperties.id, name: featureProperties.id };
@@ -230,15 +243,17 @@ async function getSpatialData() {
     try {
       const featureData =
         feature.properties.data[mapDataSourceSelector][mapOutcomeSelector];
-      returnValue.data = getValueOfInterest(
-        valueTypeSwitch,
+      const valueSeriesByType = getValueSeriesByType(
         featureData,
         allowImputations,
         feature.properties.population,
       );
+      returnValue.data = valueSeriesByType[valueTypeSwitch] || [];
+      returnValue.valueSeriesByType = valueSeriesByType;
       returnValue.dates = getCombinedWeeklyDates(featureData);
     } catch (error) {
       returnValue.data = [];
+      returnValue.valueSeriesByType = {};
       returnValue.dates = [];
     }
 
@@ -392,6 +407,16 @@ function redrawLatestSmallMultiples() {
   drawingSmallMultiples(latestSmallMultipleData);
 }
 
+function isValueSortSelected() {
+  const sortValue = document.getElementById("sortSelecter")?.value || "";
+  return sortValue.startsWith("value-") || sortValue.startsWith("change-");
+}
+
+function sortAndRedrawLatestSmallMultiples() {
+  latestSmallMultipleData = returnSortedData(latestSmallMultipleData);
+  drawingSmallMultiples(latestSmallMultipleData);
+}
+
 function getSmallMultipleChartLayout(width) {
   const { leftOffset, valueGap, valueWidth } = getTimelineLayoutMetrics();
   const timelineSliderWidth = getTimelineSliderWidth();
@@ -472,34 +497,56 @@ function getCurrentDataIndex(
   );
 }
 
-function getMonthChangeRate(processed, index) {
+function getComparisonOffset(valueType) {
+  return valueType === "percentDifference" ? 1 : MONTH_CHANGE_WEEKS;
+}
+
+function getSecondaryIndicatorValue(processed, index) {
+  const valueType = document.getElementById("map-type-switch")?.value || "count";
+  const previousIndex = index - getComparisonOffset(valueType);
   const currentValue = processed[index]?.y;
-  const previousValue = processed[index - MONTH_CHANGE_WEEKS]?.y;
+  const previousValue = processed[previousIndex]?.y;
 
   if (!Number.isFinite(currentValue) || !Number.isFinite(previousValue)) {
     return null;
   }
 
-  if (previousValue === 0) {
-    return null;
+  if (valueType === "count") {
+    if (previousValue === 0) {
+      return null;
+    }
+
+    return ((currentValue - previousValue) / Math.abs(previousValue)) * 100;
   }
 
-  return ((currentValue - previousValue) / Math.abs(previousValue)) * 100;
+  return currentValue - previousValue;
 }
 
-function getMonthChangeColor(changeRate) {
-  if (!Number.isFinite(changeRate)) return TREND_COLORS.neutral;
-  if (changeRate > 0) return TREND_COLORS.increasing;
-  if (changeRate < 0) return TREND_COLORS.decreasing;
+function getSecondaryIndicatorColor(indicatorValue) {
+  if (!Number.isFinite(indicatorValue)) return TREND_COLORS.neutral;
+  if (indicatorValue > 0) return TREND_COLORS.increasing;
+  if (indicatorValue < 0) return TREND_COLORS.decreasing;
   return TREND_COLORS.neutral;
 }
 
-function formatMonthChangeRate(changeRate) {
-  if (!Number.isFinite(changeRate)) return "N/A";
+function formatSecondaryIndicatorValue(indicatorValue) {
+  if (!Number.isFinite(indicatorValue)) return "N/A";
 
-  const absRate = Math.abs(changeRate);
-  const decimals = absRate >= 100 ? 0 : 1;
-  return `${changeRate > 0 ? "+" : ""}${changeRate.toFixed(decimals)}%`;
+  const valueType = document.getElementById("map-type-switch")?.value || "count";
+  const absValue = Math.abs(indicatorValue);
+
+  if (valueType === "count") {
+    const decimals = absValue >= 100 ? 0 : 1;
+    return `${indicatorValue > 0 ? "+" : ""}${indicatorValue.toFixed(decimals)}%`;
+  }
+
+  if (valueType === "percentDifference") {
+    const decimals = absValue >= 100 ? 0 : 1;
+    return `${indicatorValue > 0 ? "+" : ""}${indicatorValue.toFixed(decimals)}ppt`;
+  }
+
+  const decimals = absValue >= 10 ? 1 : 2;
+  return `${indicatorValue > 0 ? "+" : ""}${indicatorValue.toFixed(decimals)}`;
 }
 
 function formatCurrentValue(value) {
@@ -522,8 +569,8 @@ function formatCurrentValue(value) {
 }
 
 function buildIndicatorData(processed, dates, line, x, y) {
-  const monthChangeRates = processed.map((_, index) =>
-    getMonthChangeRate(processed, index),
+  const secondaryIndicatorValues = processed.map((_, index) =>
+    getSecondaryIndicatorValue(processed, index),
   );
 
   return {
@@ -532,9 +579,11 @@ function buildIndicatorData(processed, dates, line, x, y) {
       x: x(index),
       y: Number.isFinite(d.y) ? y(d.y) : null,
     })),
-    monthChangeRates,
-    monthChangeColors: monthChangeRates.map(getMonthChangeColor),
-    monthChangeLabels: monthChangeRates.map(formatMonthChangeRate),
+    monthChangeRates: secondaryIndicatorValues,
+    monthChangeColors: secondaryIndicatorValues.map(getSecondaryIndicatorColor),
+    monthChangeLabels: secondaryIndicatorValues.map(
+      formatSecondaryIndicatorValue,
+    ),
     currentValueLabels: processed.map((d) => formatCurrentValue(d.y)),
     tailPaths: processed.map((_, index) => {
       const tail = processed
@@ -592,6 +641,11 @@ function updateSmallMultipleDateDots(
 
 window.updateRespiratorySmallMultipleDots = updateSmallMultipleDateDots;
 document.addEventListener("respiratory-time-change", (event) => {
+  if (isValueSortSelected()) {
+    sortAndRedrawLatestSmallMultiples();
+    return;
+  }
+
   updateSmallMultipleDateDots(
     event.detail?.date ||
       window.respiratoryTimelineCurrentDate ||

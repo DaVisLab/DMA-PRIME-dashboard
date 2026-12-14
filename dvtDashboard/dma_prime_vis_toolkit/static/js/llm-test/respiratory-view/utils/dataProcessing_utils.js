@@ -44,7 +44,7 @@ function emptyFeatureCollection() {
 }
 
 function getVariableData(feature, population, outcomeVariable) {
-  return feature.properties.data[population][outcomeVariable];
+  return feature?.properties?.data?.[population]?.[outcomeVariable];
 }
 
 function getMissingCurrentValue(panelType) {
@@ -53,6 +53,10 @@ function getMissingCurrentValue(panelType) {
 
 function getDateIndexedData(feature, population, outcomeVariable, date) {
   const variableData = getVariableData(feature, population, outcomeVariable);
+  if (!variableData) {
+    return null;
+  }
+
   const targetDate = dayjs(date);
   const projectedStart = variableData.projected?.start_date;
   const timeFrames =

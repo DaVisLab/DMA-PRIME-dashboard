@@ -19,6 +19,7 @@ import {
 var formatInt = d3.format(".0f");
 var formatDate = d3.timeFormat("%b %d, %Y");
 var ttpHistoryWidthPercentage = 3 / 4;
+const medianPredictionColor = "#B34700";
 
 export function drawTooltip(
   d,
@@ -48,10 +49,23 @@ export function drawTooltip(
   var data = featureData.data[population][outcomeVariable];
 
   data.projected.start_date = parseDate(data.projected.start_date);
-  data.historical.start_date = d3.timeDay.offset(
-    data.projected.start_date,
-    -7 * data.historical.values.length,
-  );
+  data.extra = data.extra || {};
+
+  // Each scenario has its own dates; do not assume it matches a weekly index
+  // or treat an empty projected.values array as the absence of forecasts.
+  const sampleSeries = Object.entries(data.projected.samples || {}).map(
+    ([name, sample]) => ({
+      name,
+      color: "#F56600",
+      points: (sample.dates || []).map((date, i) => ({
+        date: parseDate(date),
+        value: sample.values?.[i],
+      })).filter((point) => point.date && !isNaN(point.date)),
+    }),
+  ).filter((sample) => sample.points.some((point) => hasFiniteTimelineValue(point.value)));
+  data.historical.start_date = sampleSeries.length && data.historical.start_date
+    ? parseDate(data.historical.start_date)
+    : d3.timeDay.offset(data.projected.start_date, -7 * data.historical.values.length);
 
   data.historical.values = alignWeeklyValuesToDates(
     data.historical.values,
@@ -76,9 +90,19 @@ export function drawTooltip(
     );
   }
 
-  const projectedLastFiniteDate = getLastFiniteWeeklyDate(
+  const regularProjectedLastDate = getLastFiniteWeeklyDate(
     data.projected.start_date,
     data.projected.values,
+  );
+  const sampleDates = sampleSeries.flatMap((sample) =>
+    sample.points.filter((point) => hasFiniteTimelineValue(point.value)).map((point) => point.date),
+  );
+  const projectedFirstDate = d3.min([
+    ...(regularProjectedLastDate ? [data.projected.start_date] : []),
+    ...sampleDates,
+  ]);
+  const projectedLastFiniteDate = d3.max(
+    [regularProjectedLastDate, ...sampleDates].filter(Boolean),
   );
 
   const projectedLastFiniteIndex = projectedLastFiniteDate
@@ -94,6 +118,8 @@ export function drawTooltip(
   var ttpHeight = ttpSVG.node().clientHeight;
   var ttpWidth = ttpSVG.node().clientWidth;
   var outcomeVariableString = metadata["outcome_variables"][outcomeVariable];
+  const isHsaPercentEd = geographicUnit === "hsa" &&
+    outcomeVariable === "%_influenza-attributable_ed_visits";
 
   const diseaseVariable = mapDiseaseSelector.value;
   const diseaseVariableString = metadata["diseases"][diseaseVariable];
@@ -146,7 +172,11 @@ export function drawTooltip(
   var dataInfo = header.select(".tooltip-data-info");
   dataInfo.node().innerHTML = "";
 
-  if (panelType == "rate") {
+  if (isHsaPercentEd && panelType !== "rate") {
+    dataInfo.append("p").text(
+      `${panelType === "percentDifference" ? "Percent change of " : ""}${outcomeVariableString} - ${diseaseVariableString}`,
+    );
+  } else if (panelType == "rate") {
     dataInfo
       .append("p")
       .html(
@@ -169,7 +199,7 @@ export function drawTooltip(
 
   if (projectedLastFiniteDate) {
     var tooltipString = `Projected ${outcomeVariableString} from ${formatDate(
-      d3.timeDay.offset(data.projected.start_date, -6),
+      d3.timeDay.offset(projectedFirstDate, -6),
     )} to ${formatDate(projectedLastFiniteDate)}`;
     dataInfo.append("p").html(tooltipString);
   }
@@ -187,6 +217,9 @@ export function drawTooltip(
 
   // create titles/subtitles
   Array("historical", "projected").forEach(function (e_p) {
+    if (e_p === "projected" && sampleSeries.length && !data.projected.values.length) {
+      return;
+    }
     var ttpLegendGroupItem = ttpLegendGroup
       .append("div")
       .attr("class", `tooltip-legend-group-item ${e_p}`);
@@ -241,6 +274,17 @@ export function drawTooltip(
       })
       .style("transform", "translate(.5rem,0)");
   });
+
+  if (sampleSeries.length) {
+    const scenarioLegend = ttpLegend.append("div").attr("class", "tooltip-legend-group");
+    scenarioLegend.append("p").attr("class", "tooltip-label")
+      .text(`Prediction scenarios (${sampleSeries.length}); hover a line to see its sample ID`);
+    const medianLegend = ttpLegend.append("div")
+      .attr("class", "tooltip-legend-group")
+      .append("div").attr("class", "tooltip-legend-group-item");
+    medianLegend.append("sl-icon").attr("name", "dash-lg").style("color", medianPredictionColor);
+    medianLegend.append("p").attr("class", "tooltip-label").text("Median prediction");
+  }
 
   if (panelType == "percentDifference") {
     ttpLegendGroup = ttpLegend
@@ -439,7 +483,10 @@ export function drawTooltip(
 
   // create scales
   // apply rate if necessaryand figure find max y value
-  var countMax = panelType == "rate" ? 1 / d.population : 0.0001; // so y scale is never 0-0
+  var countMin = 0;
+  var countMax = panelType == "rate" && featureData.population > 0
+    ? 1 / featureData.population
+    : 0.0001; // so y scale is never 0-0
 
   Array("historical", "projected").forEach((e_p) => {
     if (panelType == "rate") {
@@ -449,6 +496,34 @@ export function drawTooltip(
     }
     countMax = d3.max([...data[e_p]["values"], countMax]);
   });
+
+  sampleSeries.forEach((sample) => {
+    sample.points.forEach((point) => {
+      if (panelType === "rate" && hasFiniteTimelineValue(point.value)) {
+        point.value = featureData.population
+          ? (Number(point.value) / featureData.population) * 1000
+          : null;
+      }
+      if (hasFiniteTimelineValue(point.value)) {
+        countMax = Math.max(countMax, Number(point.value));
+      }
+    });
+  });
+
+  const confidenceBands = getForecastConfidenceBands(
+    data.projected.uncertainty_range,
+    Math.min(data.projected.values.length, projectedLastFiniteIndex + 1),
+    panelType,
+    featureData.population,
+  );
+  if (panelType !== "percentDifference") {
+    confidenceBands.forEach((band) => band.points.forEach((point) => {
+      if (point.lower !== null && point.upper !== null) {
+        countMin = Math.min(countMin, point.lower);
+        countMax = Math.max(countMax, point.upper);
+      }
+    }));
+  }
 
   extraSources.forEach((ds) => {
     if (panelType == "rate") {
@@ -465,11 +540,16 @@ export function drawTooltip(
     .text(d3.format(".2r")(countMax))
     .attr("x", 0)
     .attr("y", 0);
+  let yAxisLabelWidth = temp.node().getBBox().width;
+  if (countMin < 0) {
+    temp.text(d3.format(".2r")(countMin));
+    yAxisLabelWidth = Math.max(yAxisLabelWidth, temp.node().getBBox().width);
+  }
 
   var ttpMargins = {
     top: 2 * em,
     bottom: 2.5 * em,
-    left: Math.max(20, temp.node().getBBox().width) + 2 * em,
+    left: Math.max(20, yAxisLabelWidth) + 2 * em,
     right: em,
   };
   var ttpGraphWidth = ttpWidth - ttpMargins.right - ttpMargins.left;
@@ -477,7 +557,7 @@ export function drawTooltip(
   // define scales
   var yScale = d3
     .scaleLinear()
-    .domain([0, countMax])
+    .domain([countMin, countMax])
     .nice()
     .range([ttpHeight - ttpMargins.bottom, ttpMargins.top]);
 
@@ -518,17 +598,44 @@ export function drawTooltip(
       "projected",
     );
 
+    const lastHistoricalIndex = data.historical.values.findLastIndex(hasFiniteTimelineValue);
+    const lastHistorical = data.historical.values[lastHistoricalIndex];
+    sampleSeries.forEach((sample) => {
+      let previous = lastHistorical;
+      let previousDate = historicalDatesArray[lastHistoricalIndex];
+      sample.points.forEach((point) => {
+        const value = point.value;
+        point.percentDifference = hasFiniteTimelineValue(value) &&
+          hasFiniteTimelineValue(previous) && Number(previous) !== 0 &&
+          previousDate && dayjs(point.date).diff(dayjs(previousDate), "day") === 7
+          ? ((Number(value) - Number(previous)) / Math.abs(Number(previous))) * 100
+          : null;
+        previous = value;
+        previousDate = point.date;
+      });
+    });
+    const samplePercentDifferences = sampleSeries.flatMap((sample) =>
+      sample.points.map((point) => point.percentDifference).filter(hasFiniteTimelineValue),
+    );
     let pdMax = d3.max([
       ...percentDifferenceHistoricalValues,
       ...percentDifferenceProjectedValues,
+      ...samplePercentDifferences,
     ]);
 
     let pdMin = d3.min([
       ...percentDifferenceHistoricalValues,
       ...percentDifferenceProjectedValues,
+      ...samplePercentDifferences,
     ]);
 
-    pdMax = Math.min(pdMax, 500);
+    if (sampleSeries.length) {
+      pdMax = Math.min(Math.max(pdMax ?? 0, 1), 500);
+      pdMin = Math.min(pdMin ?? 0, 0);
+      if (pdMax === pdMin) pdMax = pdMin + 1;
+    } else {
+      pdMax = Math.min(pdMax, 500);
+    }
 
     temp.text(d3.format(".2r")("-100")).attr("x", 0).attr("y", 0);
 
@@ -573,8 +680,11 @@ export function drawTooltip(
       ]);
   }
 
-  const currentWeekStartDate = data.projected.values.length
-    ? d3.timeDay.offset(data.projected.start_date, -6)
+  const firstForecastDate = sampleDates.length
+    ? projectedFirstDate
+    : data.projected.values.length ? data.projected.start_date : null;
+  const currentWeekStartDate = firstForecastDate
+    ? d3.timeDay.offset(firstForecastDate, -6)
     : d3.timeDay.offset(currentDate, -6);
   const projectedEndDate = projectedLastFiniteDate || lastDate;
 
@@ -593,14 +703,18 @@ export function drawTooltip(
       return xScaleForwardProjection(date);
     }
   };
-  const visibleProjectedDates = projectedLastFiniteDate
+  const visibleProjectedDates = projectedLastFiniteDate && data.projected.values.length
     ? d3
         .range(projectedLastFiniteIndex + 1)
         .map((index) => d3.timeDay.offset(data.projected.start_date, 7 * index))
     : [];
-  const predictionAxisDates = visibleProjectedDates.filter((date) =>
-    dayjs(date).isSameOrBefore(projectedEndDate, "day"),
-  );
+  const predictionAxisDates = Array.from(
+    new Map(
+      [...visibleProjectedDates, ...sampleDates]
+        .filter((date) => dayjs(date).isSameOrBefore(projectedEndDate, "day"))
+        .map((date) => [+date, date]),
+    ).values(),
+  ).sort((a, b) => a - b);
 
   // visualize historical
   var historicalGroup = graphSVG.append("g").attr("class", "historical-group");
@@ -707,44 +821,29 @@ export function drawTooltip(
     hasFiniteTimelineValue,
   );
 
-  let projectedValues = [...data.projected.values];
+  const projectedValues = [...data.projected.values];
 
   if (projectedValues.length && projectedLastFiniteDate) {
-    if (
-      dayjs(historicalDatesArray.at(lastHistoricalValueIndex)).isSame(
-        d3.timeDay.offset(data.projected.start_date, -7),
-      )
-    ) {
-      const currentHistoricalValue = Number(
-        data.historical.values[lastHistoricalValueIndex],
-      );
-      const previousHistoricalValue = Number(
-        data.historical.values[lastHistoricalValueIndex - 1],
-      );
-      const valueAppended =
-        panelType != "percentDifference"
-          ? data.historical.values[lastHistoricalValueIndex]
-          : !Number.isFinite(currentHistoricalValue) ||
-              !Number.isFinite(previousHistoricalValue) ||
-              previousHistoricalValue === 0
-            ? null
-            : ((currentHistoricalValue - previousHistoricalValue) /
-                Math.abs(previousHistoricalValue)) *
-              100;
-
-      if (panelType == "percentDifference") {
-        percentDifferenceProjectedValues.splice(0, 0, valueAppended);
-      } else {
-        projectedValues.splice(0, 0, valueAppended);
-      }
-    } else {
-      projectedValues.splice(0, 0, projectedValues[0]);
-    }
-
-    const values =
-      panelType == "percentDifference"
-        ? percentDifferenceProjectedValues
-        : projectedValues;
+    const lastHistoricalDate = lastHistoricalValueIndex >= 0
+      ? historicalDatesArray[lastHistoricalValueIndex]
+      : null;
+    const hasAdjacentHistoricalValue = lastHistoricalDate &&
+      dayjs(data.projected.start_date).diff(dayjs(lastHistoricalDate), "day") === 7;
+    const lastHistoricalValue = hasAdjacentHistoricalValue
+      ? data.historical.values[lastHistoricalValueIndex]
+      : null;
+    const bridgeValue = panelType === "percentDifference"
+      ? hasAdjacentHistoricalValue
+        ? percentDifferenceHistoricalValues[lastHistoricalValueIndex]
+        : null
+      : lastHistoricalValue;
+    const values = [
+      bridgeValue,
+      ...(panelType === "percentDifference" ? percentDifferenceProjectedValues : projectedValues),
+    ];
+    const forecastLineX = (index) => index === -1 && hasAdjacentHistoricalValue
+      ? xScale(lastHistoricalDate)
+      : getForecastPointX(data.projected.start_date, index, xScale);
     const projectedSegmentCount = Math.min(
       projectedLastFiniteIndex + 1,
       Math.max(values.length - 1, 0),
@@ -763,11 +862,7 @@ export function drawTooltip(
         d3
           .area()
           .x((_, i2) => {
-            return getForecastPointX(
-              data.projected.start_date,
-              i1 + i2 - 1,
-              xScale,
-            );
+            return forecastLineX(i1 + i2 - 1);
           })
           .y0(panelType == "percentDifference" ? yScale2(0) : yScale(0))
           .y1((d) =>
@@ -794,11 +889,7 @@ export function drawTooltip(
         dataPointTTP.html("");
       });
 
-    if (
-      data.projected.uncertainty_range &&
-      data.projected.uncertainty_range.percentile25 != undefined &&
-      data.projected.uncertainty_range.percentile25.length > 0
-    ) {
+    if (confidenceBands.some((band) => band.points.some((point) => point.lower !== null))) {
       areaPathForPrediction.remove();
 
       predictiveGroup
@@ -813,11 +904,7 @@ export function drawTooltip(
           d3
             .line()
             .x((_, i2) =>
-              getForecastPointX(
-                data.projected.start_date,
-                i1 + i2 - 1,
-                xScale,
-              ),
+              forecastLineX(i1 + i2 - 1),
             )
             .y((d) =>
               panelType == "percentDifference" ? yScale2(d) : yScale(d),
@@ -845,96 +932,43 @@ export function drawTooltip(
           dataPointTTP.html("");
         });
 
-      const firstProjectedValue = data.projected.values[0];
-
-      const uncertainty25 =
-        panelType != "rate"
-          ? data.projected.uncertainty_range.percentile25
-          : data.projected.uncertainty_range.percentile25.map(
-              (value) => (value / featureData.population) * 1000,
-            );
-
-      const uncertainty75 =
-        panelType != "rate"
-          ? data.projected.uncertainty_range.percentile75
-          : data.projected.uncertainty_range.percentile75.map(
-              (value) => (value / featureData.population) * 1000,
-            );
-      const uncertainty2_5 =
-        panelType != "rate"
-          ? data.projected.uncertainty_range.percentile2_5
-          : data.projected.uncertainty_range.percentile2_5.map(
-              (value) => (value / featureData.population) * 1000,
-            );
-      const uncertainty97_5 =
-        panelType != "rate"
-          ? data.projected.uncertainty_range.percentile97_5
-          : data.projected.uncertainty_range.percentile97_5.map(
-              (value) => (value / featureData.population) * 1000,
-            );
-
-      uncertainty25.unshift(firstProjectedValue);
-      uncertainty75.unshift(firstProjectedValue);
-      uncertainty2_5.unshift(firstProjectedValue);
-      uncertainty97_5.unshift(firstProjectedValue);
-
-      const n = Math.min(uncertainty2_5.length, projectedSegmentCount + 1);
-
-      const band95 = d3
-        .area()
-        .x((_, i) =>
-          getForecastPointX(data.projected.start_date, i - 1, xScale),
-        )
-        .y0((_, i) => {
-          return panelType === "percentDifference"
-            ? yScale2(0)
-            : yScale(uncertainty2_5[i]);
-        })
-        .y1((_, i) => {
-          return panelType === "percentDifference"
-            ? yScale2(0)
-            : yScale(uncertainty97_5[i]);
-        })
-        .defined(
-          (_, i) => uncertainty2_5[i] != null && uncertainty97_5[i] != null,
-        );
-
-      const band50 = d3
-        .area()
-        .x((_, i) =>
-          getForecastPointX(data.projected.start_date, i - 1, xScale),
-        )
-        .y0((_, i) => {
-          return panelType === "percentDifference"
-            ? yScale2(0)
-            : yScale(uncertainty25[i]);
-        })
-        .y1((_, i) => {
-          return panelType === "percentDifference"
-            ? yScale2(0)
-            : yScale(uncertainty75[i]);
-        })
-        .defined(
-          (_, i) => uncertainty25[i] != null && uncertainty75[i] != null,
-        );
-
-      predictiveGroup
-        .append("path")
-        .datum(d3.range(n))
-        .attr("class", "path-uncertainty-50")
-        .attr("clip-path", `url(#${clipPathId})`)
-        .attr("d", band50)
-        .attr("fill", populationColorMap[population]["projected"])
-        .attr("opacity", 0.5);
-
-      predictiveGroup
-        .append("path")
-        .datum(d3.range(n))
-        .attr("class", "path-uncertainty-95")
-        .attr("clip-path", `url(#${clipPathId})`)
-        .attr("d", band95)
-        .attr("fill", populationColorMap[population]["projected"])
-        .attr("opacity", 0.2);
+      if (panelType !== "percentDifference") {
+        // Insert the wider band first, beneath the narrower band and forecast line.
+        confidenceBands.slice().reverse().forEach((band) => {
+          const bandPoints = band.points.map((point, index) => ({
+            ...point,
+            forecastIndex: index,
+          }));
+          if (
+            hasAdjacentHistoricalValue &&
+            hasFiniteTimelineValue(lastHistoricalValue) &&
+            hasFiniteTimelineValue(projectedValues[0]) &&
+            bandPoints[0]?.lower !== null &&
+            bandPoints[0]?.upper !== null &&
+            bandPoints.length
+          ) {
+            bandPoints.unshift({
+              lower: Number(lastHistoricalValue),
+              upper: Number(lastHistoricalValue),
+              isHistorical: true,
+            });
+          }
+          const area = d3.area()
+            .defined((point) => point.lower !== null && point.upper !== null)
+            .x((point) => point.isHistorical
+              ? xScale(lastHistoricalDate)
+              : getForecastPointX(data.projected.start_date, point.forecastIndex, xScale))
+            .y0((point) => yScale(point.lower))
+            .y1((point) => yScale(point.upper));
+          predictiveGroup.insert("path", ":first-child")
+            .datum(bandPoints)
+            .attr("class", `path-uncertainty-${band.level}`)
+            .attr("clip-path", `url(#${clipPathId})`)
+            .attr("d", area)
+            .attr("fill", populationColorMap[population]["projected"])
+            .attr("opacity", band.level === 95 ? 0.2 : 0.5);
+        });
+      }
     }
 
     // // marker for each datapoint on prediction line
@@ -971,6 +1005,104 @@ export function drawTooltip(
         dataPointTTP.html("");
       });
   }
+
+  // The median is calculated independently for each date from the values
+  // displayed in the current view; it is not an individual scenario.
+  const sampleTooltipPoints = [];
+  const samplePointsByName = new Map();
+  const sampleLineSegments = [];
+  const sampleLinePaths = new Map();
+  const sampleLineOpacity = sampleSeries.length > 10 ? 0.45 : 0.9;
+  const medianLineKey = Symbol("median prediction");
+  const medianPoints = getMedianSamplePoints(sampleSeries, panelType);
+  const linesToDraw = medianPoints.some((point) => hasFiniteTimelineValue(
+    panelType === "percentDifference" ? point.percentDifference : point.value,
+  ))
+    ? [...sampleSeries, { name: "Median prediction", color: medianPredictionColor, points: medianPoints, isMedian: true }]
+    : sampleSeries;
+  linesToDraw.forEach((sample) => {
+    const lineKey = sample.isMedian ? medianLineKey : sample.name;
+    const pointsForSample = [];
+    samplePointsByName.set(lineKey, pointsForSample);
+    const lineValue = (point) =>
+      panelType === "percentDifference" ? point.percentDifference : point.value;
+    const historicalValues = panelType === "percentDifference"
+      ? percentDifferenceHistoricalValues
+      : data.historical.values;
+    const linePoints = connectSampleToHistorical(
+      sample.points,
+      historicalDatesArray,
+      historicalValues,
+      lineValue,
+      panelType,
+    );
+    const sampleLine = d3.line()
+      .defined((point) => hasFiniteTimelineValue(lineValue(point)))
+      .x((point) => point.isHistorical
+        ? xScale(point.date)
+        : getWeekCenterX(point.date, xScale))
+      .y((point) => panelType === "percentDifference"
+        ? yScale2(Number(lineValue(point)))
+        : yScale(Number(lineValue(point))));
+
+    const samplePath = predictiveGroup.append("path")
+      .datum(linePoints)
+      .attr("class", sample.isMedian ? "projected-median-line" : "projected-sample-line")
+      .attr("clip-path", `url(#${clipPathId})`)
+      .attr("d", sampleLine)
+      .attr("fill", "none")
+      .attr("stroke", sample.color)
+      .attr("stroke-width", sample.isMedian ? 2.5 : 1)
+      .attr("opacity", sample.isMedian ? 1 : sampleLineOpacity);
+    sampleLinePaths.set(lineKey, samplePath);
+
+    const coordinates = linePoints.map((point) => {
+      const value = lineValue(point);
+      if (!hasFiniteTimelineValue(value)) return null;
+      return {
+        x: point.isHistorical ? xScale(point.date) : getWeekCenterX(point.date, xScale),
+        y: panelType === "percentDifference" ? yScale2(Number(value)) : yScale(Number(value)),
+      };
+    });
+    for (let index = 1; index < coordinates.length; index += 1) {
+      if (coordinates[index - 1] && coordinates[index]) {
+        sampleLineSegments.push({
+          name: lineKey,
+          start: coordinates[index - 1],
+          end: coordinates[index],
+        });
+      }
+    }
+
+    sample.points.forEach((point) => {
+      const value = lineValue(point);
+      if (!hasFiniteTimelineValue(value)) return;
+      const tooltipPoint = {
+        date: point.date,
+        value: Number(value),
+        name: sample.name,
+        x: getWeekCenterX(point.date, xScale),
+        y: panelType === "percentDifference" ? yScale2(Number(value)) : yScale(Number(value)),
+      };
+      sampleTooltipPoints.push(tooltipPoint);
+      pointsForSample.push(tooltipPoint);
+    });
+
+    if (sample.isMedian) {
+      predictiveGroup.append("g")
+        .attr("class", "projected-median-points")
+        .attr("clip-path", `url(#${clipPathId})`)
+        .attr("pointer-events", "none")
+        .selectAll("circle")
+        .data(pointsForSample)
+        .enter()
+        .append("circle")
+        .attr("cx", (point) => point.x)
+        .attr("cy", (point) => point.y)
+        .attr("r", 3)
+        .attr("fill", sample.color);
+    }
+  });
 
   if (panelType == "percentDifference") {
     const visibleProjectedValues = data.projected.values.slice(
@@ -1188,12 +1320,46 @@ export function drawTooltip(
     xScale,
     getProjectedPointX: (index) =>
       getForecastPointX(data.projected.start_date, index, xScale),
+    yScale: panelType === "percentDifference" ? yScale2 : yScale,
   });
+  tooltipPoints.push(...sampleTooltipPoints);
+  if (isHsaPercentEd && panelType !== "rate") {
+    tooltipPoints.forEach((point) => { point.isPercentOutcome = true; });
+  }
+  let highlightedSample = null;
+  let lastTooltipPoint = null;
+  const highlightSample = (name) => {
+    if (name === highlightedSample) return;
+    if (highlightedSample !== null) {
+      sampleLinePaths.get(highlightedSample)
+        ?.attr("stroke-width", highlightedSample === medianLineKey ? 2.5 : 1)
+        .attr("opacity", highlightedSample === medianLineKey ? 1 : sampleLineOpacity);
+      sampleLinePaths.get(medianLineKey)?.raise();
+    }
+    highlightedSample = name;
+    if (name !== null) {
+      sampleLinePaths.get(name)
+        ?.attr("stroke-width", 2.5)
+        .attr("opacity", 1)
+        .raise();
+    }
+  };
   const showNearestChartTooltip = function (event) {
-    const [mouseX] = d3.pointer(event, graphSVG.node());
-    const nearestPoint = getNearestTooltipPoint(tooltipPoints, mouseX);
+    const [mouseX, mouseY] = d3.pointer(event, graphSVG.node());
+    const nearestSample = getNearestSampleLine(sampleLineSegments, mouseX, mouseY, 7);
+    highlightSample(nearestSample);
+    const nearestPoint = nearestSample !== null
+      ? getNearestTooltipPoint(
+          samplePointsByName.get(nearestSample) || [],
+          mouseX,
+          mouseY,
+        )
+      : sampleSeries.length
+        ? getNearestTooltipPoint(tooltipPoints, mouseX, mouseY)
+      : d3.least(tooltipPoints, (point) => Math.abs(point.x - mouseX));
 
-    if (nearestPoint) {
+    if (nearestPoint && nearestPoint !== lastTooltipPoint) {
+      lastTooltipPoint = nearestPoint;
       createDataPointTooltipAt(
         nearestPoint,
         dataPointTTP,
@@ -1205,10 +1371,12 @@ export function drawTooltip(
   };
 
   graphSVG.on("mouseleave", function () {
+    highlightSample(null);
+    lastTooltipPoint = null;
     dataPointTTP.html("");
   });
 
-  graphSVG
+  const chartHitArea = graphSVG
     .append("rect")
     .attr("class", "tooltip-chart-hit-area")
     .attr("x", ttpMargins.left)
@@ -1217,11 +1385,23 @@ export function drawTooltip(
     .attr("height", ttpHeight - ttpMargins.bottom - ttpMargins.top)
     .attr("fill", "transparent")
     .attr("pointer-events", "all")
-    .on("mouseover", showNearestChartTooltip)
-    .on("mousemove", showNearestChartTooltip)
-    .on("pointerenter", showNearestChartTooltip)
-    .on("pointermove", showNearestChartTooltip)
     .on("click", showNearestChartTooltip);
+  const clearChartTooltip = () => {
+    highlightSample(null);
+    lastTooltipPoint = null;
+    dataPointTTP.html("");
+  };
+  if (typeof window.PointerEvent === "function") {
+    chartHitArea
+      .on("pointerenter", showNearestChartTooltip)
+      .on("pointermove", showNearestChartTooltip)
+      .on("pointerleave", clearChartTooltip);
+  } else {
+    chartHitArea
+      .on("mouseenter", showNearestChartTooltip)
+      .on("mousemove", showNearestChartTooltip)
+      .on("mouseleave", clearChartTooltip);
+  }
 
   temp.remove();
 }
@@ -1255,6 +1435,73 @@ function alignWeeklyValuesToDates(values, startDate, targetDates) {
   });
 }
 
+function getForecastConfidenceBands(range, forecastCount, panelType, population) {
+  const toDisplayValue = (value) => {
+    if (!hasFiniteTimelineValue(value)) return null;
+    if (panelType !== "rate") return Number(value);
+    return Number.isFinite(Number(population)) && Number(population) > 0
+      ? Number(value) / Number(population) * 1000
+      : null;
+  };
+
+  return [
+    { level: 95, lower: "percentile2_5", upper: "percentile97_5" },
+    { level: 50, lower: "percentile25", upper: "percentile75" },
+  ].map(({ level, lower, upper }) => {
+    const lowerValues = Array.isArray(range?.[lower]) ? range[lower] : [];
+    const upperValues = Array.isArray(range?.[upper]) ? range[upper] : [];
+    const length = Math.min(Math.max(forecastCount, 0), lowerValues.length, upperValues.length);
+    const points = Array.from({ length }, (_, index) => {
+      const lowerValue = toDisplayValue(lowerValues[index]);
+      const upperValue = toDisplayValue(upperValues[index]);
+      return lowerValue !== null && upperValue !== null && lowerValue <= upperValue
+        ? { lower: lowerValue, upper: upperValue }
+        : { lower: null, upper: null };
+    });
+    return { level, points };
+  });
+}
+
+function getMedianSamplePoints(samples, panelType) {
+  const valueKey = panelType === "percentDifference" ? "percentDifference" : "value";
+  const valuesByDate = new Map();
+
+  samples.forEach((sample) => sample.points.forEach((point) => {
+    const dateKey = getDateKey(point.date);
+    if (!valuesByDate.has(dateKey)) {
+      valuesByDate.set(dateKey, { date: point.date, values: [] });
+    }
+    if (hasFiniteTimelineValue(point[valueKey])) {
+      valuesByDate.get(dateKey).values.push(Number(point[valueKey]));
+    }
+  }));
+
+  return Array.from(valuesByDate.values())
+    .sort((a, b) => a.date - b.date)
+    .map(({ date, values }) => ({ date, [valueKey]: values.length ? d3.median(values) : null }));
+}
+
+function connectSampleToHistorical(points, historicalDates, historicalValues, lineValue, panelType) {
+  const historicalIndex = historicalValues.findLastIndex(hasFiniteTimelineValue);
+  const historicalDate = historicalDates[historicalIndex];
+  const firstPoint = points[0];
+
+  if (
+    historicalIndex < 0 ||
+    !historicalDate ||
+    !firstPoint ||
+    !hasFiniteTimelineValue(lineValue(firstPoint)) ||
+    dayjs(firstPoint.date).diff(dayjs(historicalDate), "day") !== 7
+  ) {
+    return points;
+  }
+
+  const historicalValue = historicalValues[historicalIndex];
+  const anchor = { date: historicalDate, isHistorical: true };
+  anchor[panelType === "percentDifference" ? "percentDifference" : "value"] = historicalValue;
+  return [anchor, ...points];
+}
+
 function getWeekCenterX(weekEndDate, xScale) {
   const weekStartDate = d3.timeDay.offset(weekEndDate, -6);
 
@@ -1283,6 +1530,7 @@ function buildTooltipPoints({
   projectedValues,
   xScale,
   getProjectedPointX,
+  yScale,
 }) {
   const tooltipPoints = [];
 
@@ -1296,6 +1544,7 @@ function buildTooltipPoints({
       date,
       value: numericValue,
       x: xScale(date),
+      y: yScale(numericValue),
     });
   });
 
@@ -1309,16 +1558,56 @@ function buildTooltipPoints({
       date,
       value: numericValue,
       x: getProjectedPointX ? getProjectedPointX(index) : xScale(date),
+      y: yScale(numericValue),
     });
   });
 
   return tooltipPoints;
 }
 
-function getNearestTooltipPoint(tooltipPoints, mouseX) {
+function getNearestSampleLine(segments, mouseX, mouseY, maxDistance) {
+  let nearestName = null;
+  let nearestDistanceSquared = maxDistance * maxDistance;
+
+  for (const { name, start, end } of segments) {
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const lengthSquared = dx * dx + dy * dy;
+    const position = lengthSquared
+      ? Math.max(0, Math.min(1, ((mouseX - start.x) * dx + (mouseY - start.y) * dy) / lengthSquared))
+      : 0;
+    const distanceSquared =
+      (mouseX - (start.x + position * dx)) ** 2 +
+      (mouseY - (start.y + position * dy)) ** 2;
+    if (distanceSquared < nearestDistanceSquared) {
+      nearestDistanceSquared = distanceSquared;
+      nearestName = name;
+    }
+  }
+
+  return nearestName;
+}
+
+function getNearestTooltipPoint(tooltipPoints, mouseX, mouseY) {
   if (!tooltipPoints.length) return null;
 
-  return d3.least(tooltipPoints, (point) => Math.abs(point.x - mouseX));
+  let nearestX = Infinity;
+  for (const point of tooltipPoints) {
+    if (!Number.isFinite(point.x)) continue;
+    nearestX = Math.min(nearestX, Math.abs(point.x - mouseX));
+  }
+
+  let nearestPoint = null;
+  let nearestY = Infinity;
+  for (const point of tooltipPoints) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+    const distanceY = Math.abs(point.y - mouseY);
+    if (Math.abs(point.x - mouseX) <= nearestX + 0.5 && distanceY < nearestY) {
+      nearestPoint = point;
+      nearestY = distanceY;
+    }
+  }
+  return nearestPoint;
 }
 
 function createDataPointTooltip(
@@ -1375,15 +1664,16 @@ function createDataPointTooltipAt(
     d3.timeDay.offset(point.date, -6),
   )} - ${tooltipDateFormat(point.date)}`;
 
-  let valueStr =
-    panelType == "rate"
+  let valueStr = point.isPercentOutcome
+    ? `${value.toFixed(3)}%`
+    : panelType == "rate"
       ? `${value.toFixed(3)} per 1000`
       : value.toFixed(3).toString();
 
   let valueTypeStr;
   switch (panelType) {
     case "count":
-      valueTypeStr = "Count";
+      valueTypeStr = point.isPercentOutcome ? "ED visits" : "Count";
       break;
     case "rate":
       valueTypeStr = "Rate";
@@ -1403,7 +1693,7 @@ function createDataPointTooltipAt(
 
   dataPointTTP
     .append("text")
-    .text(`${valueTypeStr}: ${valueStr}`)
+    .text(`${point.name ? `${point.name} - ` : ""}${valueTypeStr}: ${valueStr}`)
     .attr("x", dx)
     .attr("y", dy + 0.75 * em);
 

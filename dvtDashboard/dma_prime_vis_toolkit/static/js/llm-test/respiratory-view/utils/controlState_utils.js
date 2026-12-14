@@ -34,14 +34,63 @@ export function chooseAvailableValue(values, currentValue, preferredValues = [])
   return values[0] || "";
 }
 
+function uniqueValues(values) {
+  return Array.from(new Set(values.filter(Boolean)));
+}
+
+const GEOGRAPHIC_UNIT_DISPLAY_ORDER = ["state", "region", "county", "facility"];
+
+export function sortGeographicUnitOptions(selectEl) {
+  if (!selectEl) return;
+
+  const options = Array.from(selectEl.querySelectorAll("sl-option")).filter(
+    (option) => option.parentElement === selectEl,
+  );
+  const fallbackIndexStart = GEOGRAPHIC_UNIT_DISPLAY_ORDER.length;
+
+  options
+    .map((option, index) => ({
+      option,
+      index,
+      orderIndex: GEOGRAPHIC_UNIT_DISPLAY_ORDER.indexOf(getSelectValue(option)),
+    }))
+    .sort((a, b) => {
+      const aOrder =
+        a.orderIndex === -1 ? fallbackIndexStart + a.index : a.orderIndex;
+      const bOrder =
+        b.orderIndex === -1 ? fallbackIndexStart + b.index : b.orderIndex;
+
+      return aOrder - bOrder;
+    })
+    .forEach(({ option }) => selectEl.appendChild(option));
+}
+
 export function getAvailableGeographicUnits(metadata, disease) {
-  return Object.keys(metadata.available_models?.[disease] ?? {});
+  const values = Object.keys(metadata.available_models?.[disease] ?? {});
+
+  if (disease === "respiratory_diseases") {
+    return uniqueValues([...values, "state", "facility", "region"]);
+  }
+
+  return values;
 }
 
 export function getAvailablePopulations(metadata, disease, geographicUnit) {
-  return Object.keys(
+  const values = Object.keys(
     metadata.available_models?.[disease]?.[geographicUnit] ?? {},
   );
+
+  if (disease === "respiratory_diseases") {
+    if (geographicUnit === "state" || geographicUnit === "region") {
+      return uniqueValues([...values, "general_population"]);
+    }
+
+    if (geographicUnit === "facility") {
+      return uniqueValues([...values, "health_system"]);
+    }
+  }
+
+  return values;
 }
 
 export function getAvailableOutcomeVariables(
@@ -50,9 +99,23 @@ export function getAvailableOutcomeVariables(
   geographicUnit,
   population,
 ) {
-  return (
-    metadata.available_models?.[disease]?.[geographicUnit]?.[population] ?? []
-  );
+  const values =
+    metadata.available_models?.[disease]?.[geographicUnit]?.[population] ?? [];
+
+  if (disease === "respiratory_diseases") {
+    if (
+      (geographicUnit === "state" || geographicUnit === "region") &&
+      population === "general_population"
+    ) {
+      return uniqueValues([...values, "inpatient_hospitalizations"]);
+    }
+
+    if (geographicUnit === "facility" && population === "health_system") {
+      return uniqueValues([...values, "all_encounters"]);
+    }
+  }
+
+  return values;
 }
 
 function setOptionVisibility(selectEl, visibleValues) {
@@ -97,8 +160,18 @@ export function applyRespiratoryOptionRestrictions({
   );
 
   if (disease === "respiratory_diseases") {
-    setOptionVisibility(geographicUnitEl, ["facility"]);
-    setOptionVisibility(populationEl, ["health_system"]);
+    const isFacility = geographicUnit === "facility";
+
+    setOptionVisibility(geographicUnitEl, ["state", "facility", "region"]);
+    sortGeographicUnitOptions(geographicUnitEl);
+    setOptionVisibility(
+      populationEl,
+      isFacility ? ["health_system"] : ["general_population"],
+    );
+    setOptionVisibility(
+      outcomeEl,
+      isFacility ? ["all_encounters"] : ["inpatient_hospitalizations"],
+    );
     return;
   }
 
@@ -110,6 +183,7 @@ export function applyRespiratoryOptionRestrictions({
       ? ["state", "region"]
       : ["state"];
   setOptionVisibility(geographicUnitEl, visibleGeographicUnits);
+  sortGeographicUnitOptions(geographicUnitEl);
 
   outcomeEl.querySelectorAll("sl-option").forEach((option) => {
     if (getSelectValue(option) === "all_hospitalizations") {
@@ -126,7 +200,11 @@ export function resolveRespiratoryControlState(metadata, currentState) {
   );
   const preferredGeographicUnits =
     disease === "respiratory_diseases"
-      ? ["facility"]
+      ? currentState.geographicUnit === "state"
+        ? ["state", "facility", "region"]
+        : currentState.geographicUnit === "region"
+          ? ["region", "facility", "state"]
+          : ["facility", "region", "state"]
       : currentState.geographicUnit === "facility"
         ? ["state", "region"]
         : [];
@@ -144,7 +222,9 @@ export function resolveRespiratoryControlState(metadata, currentState) {
   );
   const preferredPopulations =
     disease === "respiratory_diseases"
-      ? ["health_system"]
+      ? geographicUnit === "facility"
+        ? ["health_system"]
+        : ["general_population"]
       : ["general_population"];
   let population = chooseAvailableValue(
     availablePopulations,
@@ -160,7 +240,9 @@ export function resolveRespiratoryControlState(metadata, currentState) {
   );
   const preferredOutcomeVariables =
     disease === "respiratory_diseases"
-      ? ["all_encounters"]
+      ? geographicUnit === "facility"
+        ? ["all_encounters"]
+        : ["inpatient_hospitalizations"]
       : ["inpatient_hospitalizations", "positive_tests"];
   let outcomeVariable =
     availableOutcomeVariables.includes(currentState.outcomeVariable) &&

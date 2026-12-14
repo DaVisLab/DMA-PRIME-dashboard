@@ -35,7 +35,7 @@ options %}
     <p slot="label">Geographic unit</p>
     {% for region in metadata['available_models']['influenza'].keys() %}
     <sl-option class="exploration-geographic-unit-option" value="{{ region }}"
-      >{{ metadata['region_sizes'][region] }}</sl-option
+      >{{ 'Health-Service Area (Hsa)' if region == 'hsa' else metadata['region_sizes'][region] }}</sl-option
     >
     {% endfor %}
   </sl-select>

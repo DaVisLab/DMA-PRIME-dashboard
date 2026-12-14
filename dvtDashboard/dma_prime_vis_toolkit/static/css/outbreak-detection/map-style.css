@@ -42,7 +42,8 @@ svg {
 
 #disease-explanation {
   /* font-size: var(--sl-font-size-x-small); */
-  font-size: var(--sl-font-size-x-medium);
+  /* font-size: var(--sl-font-size-x-medium); */
+  font-size: .9rem;
 }
 .form-check-input {
   border-color: gray !important;

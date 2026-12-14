@@ -424,7 +424,12 @@ def create_app(development=False, dataDir=None):
     def mobile_health_clinics():
         data_version = get_data_version_from_request(request, current_user)
 
-        metadata = {"data_version": data_version}
+        metadata = {
+            "data_version": data_version,
+            "mobile_health_allocation_url": os.getenv(
+                "MOBILE_HEALTH_ALLOCATION_URL", ""
+            ),
+        }
 
         panels = [
             {
@@ -432,11 +437,16 @@ def create_app(development=False, dataDir=None):
                 "displayName": "DMA-PRIME",
             },
             {
-                "name": "map",
-                "displayName": "Map View",
+                "name": "allocation",
+                "displayName": "MHC Placement Decision",
                 "active": True,
-                "html": "mobile-health-clinic/mhc-map-panel.html",
+                "html": "mobile-health-clinic/mhc-allocation-panel.html",
             },
+            {
+                "name": "map",
+                "displayName": "MHC Past Allocation",
+                "html": "mobile-health-clinic/mhc-map-panel.html",
+            }
         ]
         return render_template(
             "mobile-health-clinic/mhc-base.html", panels=panels, metadata=metadata

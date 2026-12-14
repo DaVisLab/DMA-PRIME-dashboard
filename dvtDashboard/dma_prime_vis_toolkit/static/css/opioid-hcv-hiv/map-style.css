@@ -85,7 +85,8 @@ sl-details.sidebar-detail-container::part(content) {
 }
 .map-secondary-sidebar-value::part(textarea) {
     width: calc(100% - 2 * var(--sl-input-spacing-small));
-    white-space: nowrap;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .map-secondary-sidebar-value::part(base) {

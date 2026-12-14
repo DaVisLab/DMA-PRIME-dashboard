@@ -618,11 +618,15 @@ function updateChoropleth(
   const values = [];
 
   for (const feature of data.features) {
-    const { data } = feature.properties;
-    const variableData = data[population][outcomeVariable];
+    const variableData =
+      feature?.properties?.data?.[population]?.[outcomeVariable];
 
-    let historicalValues = variableData.historical.values.slice(-52);
-    let projectedValues = variableData.projected.values.slice(-52);
+    if (!variableData) {
+      continue;
+    }
+
+    let historicalValues = variableData.historical?.values?.slice(-52) || [];
+    let projectedValues = variableData.projected?.values?.slice(-52) || [];
 
     if (mapType === "rate") {
       historicalValues = historicalValues.map((value) =>
@@ -949,21 +953,25 @@ function updateMapWarnings() {
 
   for (const feature of regionData.features) {
     const thisData =
-      feature.properties.data[mapPopulationSelector.value][
+      feature?.properties?.data?.[mapPopulationSelector.value]?.[
         mapOutcomeVariableSelector.value
       ];
 
-    const hasProjection = thisData.projected.values.length;
+    if (!thisData) {
+      continue;
+    }
+
+    const hasProjection = thisData.projected?.values?.length || 0;
 
     if (noForecast) {
-      const hasHistorical = thisData.historical.values.length;
+      const hasHistorical = thisData.historical?.values?.length || 0;
       noForecast = !(hasHistorical || hasProjection);
     }
 
     if (noForecastThisWeek || allForecast) {
-      const startECurr = dayjs(thisData.projected.start_date).isSame(
-        currentDate,
-      );
+      const projectedStart = thisData.projected?.start_date;
+      const startECurr =
+        projectedStart && dayjs(projectedStart).isSame(currentDate);
 
       if (hasProjection) {
         noForecastThisWeek = noForecastThisWeek && !startECurr;

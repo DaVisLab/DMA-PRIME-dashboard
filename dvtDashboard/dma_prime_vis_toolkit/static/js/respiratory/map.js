@@ -17,6 +17,7 @@ import {
   facility_dataProcessing,
   call_data,
   getCurDateValueFromFeature,
+  getHsaForecastSampleMeans,
 } from "/static/js/respiratory/utils/dataProcessing_utils.js";
 
 import {
@@ -208,7 +209,19 @@ const setLoadingVisible = (visible) => {
 };
 
 const isGeographicChoroplethUnit = (unit) =>
-  ["state", "region", "county", "zcta"].includes(unit);
+  ["state", "region", "county", "zcta", "hsa"].includes(unit);
+
+let countyBoundaryRequest;
+const getCountyBoundaries = () => {
+  if (!countyBoundaryRequest) {
+    countyBoundaryRequest = d3.json("/data/map/county").catch((error) => {
+      countyBoundaryRequest = undefined;
+      console.warn("Unable to load county boundaries", error);
+      return { type: "FeatureCollection", features: [] };
+    });
+  }
+  return countyBoundaryRequest;
+};
 
 const getSelectedFeatureId = () => selectedItems.feature?.properties?.id;
 
@@ -359,6 +372,9 @@ drawStateHospitalizations(
   mapStateHospitalizationsSubtitle,
 );
 
+let latestMapDataRequest = 0;
+let mapDataRequestPending = false;
+
 async function redraw(
   resetWarnings = false,
   fetchData = false,
@@ -367,14 +383,21 @@ async function redraw(
   applyMapControlState(getMapControlState());
   updateMapTitle();
 
+  // The latest fetch will render using the current controls when it completes.
+  if (!fetchData && mapDataRequestPending) return;
+
   if (fetchData) {
     setLoadingVisible(true);
-
-    regionData = await call_data(
+    mapDataRequestPending = true;
+    const requestId = ++latestMapDataRequest;
+    const requestedData = await call_data(
       mapGeographicUnitSelector.value,
       mapDiseaseSelector.value,
       metadata.data_version,
     );
+    if (requestId !== latestMapDataRequest) return;
+    mapDataRequestPending = false;
+    regionData = requestedData;
 
     if (mapGeographicUnitSelector.value === "facility") {
       const facilityUnitSelected = document.querySelector(
@@ -406,6 +429,19 @@ async function redraw(
 
   if (isGeographicChoroplethUnit(mapGeographicUnitSelector.value)) {
     layers.push(getChoroplethLayer(regionData));
+    if (mapGeographicUnitSelector.value === "hsa") {
+      layers.push(new GeoJsonLayer({
+        id: "hsa_county_outline",
+        data: getCountyBoundaries(),
+        pickable: false,
+        depthTest: false,
+        filled: false,
+        stroked: true,
+        lineWidthUnits: "pixels",
+        getLineWidth: 0.8,
+        getLineColor: [45, 45, 45, 100],
+      }));
+    }
   } else if (
     mapGeographicUnitSelector.value === "facility" &&
     document.querySelector('input[name="map-facilityOptionGroup"]:checked')
@@ -580,6 +616,8 @@ function getColor(feature) {
   return [82, 82, 91];
 }
 
+let lastChoroplethInputs = null;
+
 function updateChoropleth(
   data,
   mapType,
@@ -587,6 +625,11 @@ function updateChoropleth(
   outcomeVariable,
   imputations = true,
 ) {
+  const inputs = [data, mapType, population, outcomeVariable, imputations];
+  if (lastChoroplethInputs?.every((value, index) => value === inputs[index])) {
+    return;
+  }
+
   if (mapType === "percentDifference") {
     choroplethColorMap = d3
       .scaleLinear()
@@ -601,17 +644,28 @@ function updateChoropleth(
       ])
       .clamp(true)
       .unknown(unknownColor);
+    lastChoroplethInputs = inputs;
     return;
   }
 
   const values = [];
 
   for (const feature of data.features) {
-    const { data } = feature.properties;
-    const variableData = data[population][outcomeVariable];
+    const variableData =
+      feature?.properties?.data?.[population]?.[outcomeVariable];
 
-    let historicalValues = variableData.historical.values.slice(-52);
-    let projectedValues = variableData.projected.values.slice(-52);
+    if (!variableData) {
+      continue;
+    }
+
+    let historicalValues = variableData.historical?.values?.slice(-52) || [];
+    let projectedValues = variableData.projected?.values?.slice(-52) || [];
+    const sampleValues = imputations || !variableData.projected?.imputed
+      ? Array.from(
+          getHsaForecastSampleMeans(feature, population, outcomeVariable).values(),
+          (entry) => entry.value,
+        )
+      : [];
 
     if (mapType === "rate") {
       historicalValues = historicalValues.map((value) =>
@@ -621,11 +675,15 @@ function updateChoropleth(
       projectedValues = projectedValues.map((value) =>
         toRateValue(value, feature.properties.population),
       );
+      sampleValues.forEach((value, index) => {
+        sampleValues[index] = toRateValue(value, feature.properties.population);
+      });
     }
 
     values.push(
       ...historicalValues.filter((value) => Number.isFinite(value)),
       ...projectedValues.filter((value) => Number.isFinite(value)),
+      ...sampleValues.filter((value) => Number.isFinite(value)),
     );
   }
 
@@ -643,6 +701,7 @@ function updateChoropleth(
       .unknown(unknownColor)
       .nice();
 
+    lastChoroplethInputs = inputs;
     return;
   }
 
@@ -654,6 +713,7 @@ function updateChoropleth(
     .interpolate(() => (t) => d3.interpolateRdBu(1 - t)) // reversed
     .unknown(unknownColor)
     .nice();
+  lastChoroplethInputs = inputs;
 }
 
 function drawLegend() {
@@ -938,21 +998,31 @@ function updateMapWarnings() {
 
   for (const feature of regionData.features) {
     const thisData =
-      feature.properties.data[mapPopulationSelector.value][
+      feature?.properties?.data?.[mapPopulationSelector.value]?.[
         mapOutcomeVariableSelector.value
       ];
 
-    const hasProjection = thisData.projected.values.length;
+    if (!thisData) {
+      continue;
+    }
+
+    const hasProjection =
+      (thisData.projected?.values?.length || 0) > 0 ||
+      Object.values(thisData.projected?.samples || {}).some((sample) =>
+        sample?.values?.some(
+          (value) => value !== null && value !== "" && Number.isFinite(Number(value)),
+        ),
+      );
 
     if (noForecast) {
-      const hasHistorical = thisData.historical.values.length;
+      const hasHistorical = thisData.historical?.values?.length || 0;
       noForecast = !(hasHistorical || hasProjection);
     }
 
     if (noForecastThisWeek || allForecast) {
-      const startECurr = dayjs(thisData.projected.start_date).isSame(
-        currentDate,
-      );
+      const projectedStart = thisData.projected?.start_date;
+      const startECurr =
+        projectedStart && dayjs(projectedStart).isSame(currentDate);
 
       if (hasProjection) {
         noForecastThisWeek = noForecastThisWeek && !startECurr;

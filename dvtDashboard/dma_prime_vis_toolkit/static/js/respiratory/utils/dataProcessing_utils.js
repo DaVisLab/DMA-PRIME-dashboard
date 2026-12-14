@@ -1,4 +1,4 @@
-import { getTimeFrameStartDate } from "./time_utils.js";
+import { getTimeFrameStartDate, hasFiniteTimelineValue } from "./time_utils.js";
 
 function finiteNumber(value, fallback = NaN) {
   const parsedValue = parseFloat(value);
@@ -43,8 +43,70 @@ function emptyFeatureCollection() {
   };
 }
 
+// Share only concurrent requests; subsequent calls still fetch fresh data.
+const inFlightRespiratoryRequests = new Map();
+
 function getVariableData(feature, population, outcomeVariable) {
-  return feature.properties.data[population][outcomeVariable];
+  return feature?.properties?.data?.[population]?.[outcomeVariable];
+}
+
+const hsaSampleMeansCache = new WeakMap();
+
+function hasHsaForecastSamples(feature, variableData, outcomeVariable) {
+  return feature?.properties?.HSA !== undefined &&
+    outcomeVariable === "%_influenza-attributable_ed_visits" &&
+    Boolean(variableData?.projected?.samples);
+}
+
+// Keep sample averages separate from the source data and calculate them once
+// per fetched feature. Percent change is averaged per sample, as in the charts.
+export function getHsaForecastSampleMeans(feature, population, outcomeVariable) {
+  const variableData = getVariableData(feature, population, outcomeVariable);
+  if (!hasHsaForecastSamples(feature, variableData, outcomeVariable)) return new Map();
+  if (hsaSampleMeansCache.has(variableData)) return hsaSampleMeansCache.get(variableData);
+
+  const historical = variableData.historical?.values || [];
+  const historicalStart = getTimeFrameStartDate("historical", variableData);
+  const lastIndex = historical.findLastIndex(hasFiniteTimelineValue);
+  const lastDate = lastIndex >= 0 && historicalStart?.isValid()
+    ? historicalStart.add(lastIndex, "week")
+    : null;
+  const historicalEnd = historicalStart?.isValid() && historical.length
+    ? historicalStart.add(historical.length - 1, "week")
+    : null;
+  const totals = new Map();
+
+  Object.values(variableData.projected.samples).forEach((sample) => {
+    let previous = lastIndex >= 0 ? Number(historical[lastIndex]) : null;
+    let previousDate = lastDate;
+    (sample?.dates || []).forEach((rawDate, index) => {
+      const date = rawDate ? dayjs(rawDate) : null;
+      const raw = sample.values?.[index];
+      const value = hasFiniteTimelineValue(raw) ? Number(raw) : null;
+      if (date?.isValid() && (!historicalEnd || date.isAfter(historicalEnd, "day"))) {
+        const key = date.format("YYYY-MM-DD");
+        if (!totals.has(key)) totals.set(key, { sum: 0, count: 0, changeSum: 0, changeCount: 0 });
+        const total = totals.get(key);
+        if (value !== null) {
+          total.sum += value;
+          total.count += 1;
+          if (previous !== null && previous !== 0 && previousDate && date.diff(previousDate, "day") === 7) {
+            total.changeSum += ((value - previous) / Math.abs(previous)) * 100;
+            total.changeCount += 1;
+          }
+        }
+      }
+      previous = value;
+      previousDate = date?.isValid() ? date : null;
+    });
+  });
+
+  const means = new Map(Array.from(totals, ([date, total]) => [date, {
+    value: total.count ? total.sum / total.count : NaN,
+    percentDifference: total.changeCount ? total.changeSum / total.changeCount : NaN,
+  }]));
+  hsaSampleMeansCache.set(variableData, means);
+  return means;
 }
 
 function getMissingCurrentValue(panelType) {
@@ -53,6 +115,10 @@ function getMissingCurrentValue(panelType) {
 
 function getDateIndexedData(feature, population, outcomeVariable, date) {
   const variableData = getVariableData(feature, population, outcomeVariable);
+  if (!variableData) {
+    return null;
+  }
+
   const targetDate = dayjs(date);
   const projectedStart = variableData.projected?.start_date;
   const timeFrames =
@@ -86,6 +152,13 @@ function getDateIndexedData(feature, population, outcomeVariable, date) {
 }
 
 function getRawDateValue(feature, population, outcomeVariable, date) {
+  const variableData = getVariableData(feature, population, outcomeVariable);
+  const sampleMean = hasHsaForecastSamples(feature, variableData, outcomeVariable)
+    ? getHsaForecastSampleMeans(feature, population, outcomeVariable)
+        .get(dayjs(date).format("YYYY-MM-DD"))
+    : undefined;
+  if (sampleMean) return sampleMean.value;
+
   const dateIndexedData = getDateIndexedData(
     feature,
     population,
@@ -101,16 +174,22 @@ function getRawDateValue(feature, population, outcomeVariable, date) {
 }
 
 export async function call_data(geoSelected, diseaseSelected, data_version) {
-  const url = `/data/respiratory/${geoSelected}/${
-    diseaseSelected
-  }?data_version=${data_version}&${parseInt(Math.random() * 9999999999)}`;
-
-  try {
-    const data = await d3.json(url);
-    return Array.isArray(data?.features) ? data : emptyFeatureCollection();
-  } catch (error) {
-    return emptyFeatureCollection();
+  const key = JSON.stringify([geoSelected, diseaseSelected, data_version]);
+  let request = inFlightRespiratoryRequests.get(key);
+  if (!request) {
+    const url = `/data/respiratory/${geoSelected}/${
+      diseaseSelected
+    }?data_version=${data_version}&${parseInt(Math.random() * 9999999999)}`;
+    request = d3.json(url)
+      .catch(() => emptyFeatureCollection())
+      .finally(() => inFlightRespiratoryRequests.delete(key));
+    inFlightRespiratoryRequests.set(key, request);
   }
+
+  const data = await request;
+  return Array.isArray(data?.features)
+    ? { ...data, features: data.features.slice() }
+    : emptyFeatureCollection();
 }
 
 export function facility_dataProcessing(features, facility_unit) {
@@ -158,6 +237,29 @@ export function getCurDateValueFromFeature(
   projectionType = undefined,
   targetDate = window.currentDate,
 ) {
+  const variableData = getVariableData(feature, population, outcomeVariable);
+  const sampleMean = projectionType !== "historical" &&
+    hasHsaForecastSamples(feature, variableData, outcomeVariable)
+    ? getHsaForecastSampleMeans(feature, population, outcomeVariable)
+        .get(dayjs(targetDate).format("YYYY-MM-DD"))
+    : undefined;
+  if (sampleMean) {
+    if (!imputations && variableData.projected.imputed) {
+      return getMissingCurrentValue(panelType);
+    }
+    if (panelType === "percentDifference") {
+      const previousDate = dayjs(targetDate).subtract(1, "week").toDate();
+      return [
+        getRawDateValue(feature, population, outcomeVariable, previousDate),
+        sampleMean.value,
+        sampleMean.percentDifference,
+      ];
+    }
+    return panelType === "rate"
+      ? safeRate(sampleMean.value, feature.properties.population)
+      : sampleMean.value;
+  }
+
   let dateIndexedData;
 
   if (projectionType) {

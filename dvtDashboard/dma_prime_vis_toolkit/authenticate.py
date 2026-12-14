@@ -103,6 +103,16 @@ def refresh():
     return "", 204
 
 
+@bp.route("/login-check", methods=["GET"])
+def nginx_auth_check():
+    if not current_user.is_authenticated:
+        original_uri = request.headers.get("X-Original-URI", request.url)
+        login_redirect = login_url(login_manager.login_view, next_url=original_uri)
+        # auth_request requires 2xx, 401, or 403. NGINX can use this header
+        # to redirect the original browser request after a 401 response.
+        return "", 401, {"Location": login_redirect}
+    return "", 204
+
 @bp.route("/two_factor_setup", methods=["GET"])
 def two_factor_setup():
     email = session.get("email")

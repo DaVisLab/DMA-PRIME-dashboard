@@ -30,6 +30,7 @@ from .config import (
     DATA_DASHBOARDS,
     GEOJSON_FILES,
     SPATIAL_UNITS,
+    RESPIRATORY_SPATIAL_UNITS,
     UI_TO_DATA_DASHBOARD,
 )
 
@@ -83,7 +84,7 @@ def health_care_facility():
 def get_respiratory_hospitalizations(region_size="zcta", disease="covid-19"):
     # hospitalization data based on disease
     
-    if region_size not in SPATIAL_UNITS:
+    if region_size not in RESPIRATORY_SPATIAL_UNITS:
         abort(404)
 
     data_version = get_data_version_from_request(request, current_user)
@@ -109,7 +110,7 @@ def get_respiratory_hospitalizations(region_size="zcta", disease="covid-19"):
 @login_required
 def get_all_respiratory_hospitalizations(region_size="zcta", disease="covid-19"):
     # hospitalization data based on disease
-    if region_size not in SPATIAL_UNITS:
+    if region_size not in RESPIRATORY_SPATIAL_UNITS:
         abort(404)
     
     data_version = get_data_version_from_request(request, current_user)

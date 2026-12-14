@@ -1,3 +1,5 @@
+import { getNearestDateIndex } from "./utils/time_utils.js";
+
 export const unitHeight = 40;
 export function highlightSmallMultipleUnit(smallMultipleID) {
   let selection = d3.select(smallMultipleID);
@@ -126,13 +128,62 @@ export function resetSmallMultipleUnitPosition(featureID) {
 }
 
 export function returnSortedData(dataBySpace) {
-  const listOrder = document.getElementById("sortSelecter").value;
-  const latestFiniteValue = (data) => {
-    const value = data.data
-      .slice()
-      .reverse()
-      .find((d) => Number.isFinite(d));
-    return value ?? -Infinity;
+  if (!Array.isArray(dataBySpace)) return dataBySpace;
+
+  const listOrder = document.getElementById("sortSelecter")?.value || "";
+  const selectedValueType =
+    document.getElementById("map-type-switch")?.value || "count";
+  const selectedDate =
+    window.respiratoryAnimationDate ||
+    window.respiratoryTimelineCurrentDate ||
+    window.currentDate;
+  const comparisonOffset = selectedValueType === "percentDifference" ? 1 : 4;
+  const sortableValue = (data) => {
+    const values = data?.valueSeriesByType?.[selectedValueType] || data?.data;
+    if (!Array.isArray(values) || !values.length) return null;
+
+    const index = getNearestDateIndex(data?.dates, selectedDate);
+    const value = values[index];
+    return Number.isFinite(value) ? value : null;
+  };
+  const sortableChangeValue = (data) => {
+    const values = data?.valueSeriesByType?.[selectedValueType] || data?.data;
+    if (!Array.isArray(values) || !values.length) return null;
+
+    const index = getNearestDateIndex(data?.dates, selectedDate);
+    const currentValue = values[index];
+    const previousValue = values[index - comparisonOffset];
+
+    if (!Number.isFinite(currentValue) || !Number.isFinite(previousValue)) {
+      return null;
+    }
+
+    if (selectedValueType === "count") {
+      if (previousValue === 0) return null;
+      return ((currentValue - previousValue) / Math.abs(previousValue)) * 100;
+    }
+
+    return currentValue - previousValue;
+  };
+  const sortByCachedValue = (getValue, direction) => {
+    const sortValues = new Map(
+      dataBySpace.map((data) => [data, getValue(data)])
+    );
+
+    dataBySpace.sort((a, b) => {
+      const aValue = sortValues.get(a);
+      const bValue = sortValues.get(b);
+      const aHasValue = Number.isFinite(aValue);
+      const bHasValue = Number.isFinite(bValue);
+
+      if (!aHasValue && !bHasValue) return a.name.localeCompare(b.name);
+      if (!aHasValue) return 1;
+      if (!bHasValue) return -1;
+
+      return direction === "desc" ? bValue - aValue : aValue - bValue;
+    });
+
+    return dataBySpace;
   };
 
   if (listOrder === "alphabetical-high") {
@@ -148,16 +199,16 @@ export function returnSortedData(dataBySpace) {
     return dataBySpace;
   }
   if (listOrder === "value-high") {
-    dataBySpace.sort((a, b) => {
-      return latestFiniteValue(b) - latestFiniteValue(a);
-    });
-    return dataBySpace;
+    return sortByCachedValue(sortableValue, "desc");
   }
   if (listOrder === "value-low") {
-    dataBySpace.sort((a, b) => {
-      return latestFiniteValue(a) - latestFiniteValue(b);
-    });
-    return dataBySpace;
+    return sortByCachedValue(sortableValue, "asc");
+  }
+  if (listOrder === "change-high") {
+    return sortByCachedValue(sortableChangeValue, "desc");
+  }
+  if (listOrder === "change-low") {
+    return sortByCachedValue(sortableChangeValue, "asc");
   }
 
   return dataBySpace;

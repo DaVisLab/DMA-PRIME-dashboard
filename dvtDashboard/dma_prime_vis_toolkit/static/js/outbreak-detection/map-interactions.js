@@ -110,6 +110,12 @@ popup.on("close", e => {
 })
 
 map.on("click", e => {
+    const geoTooltip = document.getElementById("geo-tooltip")
+    if (geoTooltip) {
+        geoTooltip.style.display = "none"
+    }
+    selectedItems.hoverRegion = undefined
+
     var temp = {x: e.point.x, y: e.point.y}
     var thisObject = deckOverlay.pickObject(temp)
 

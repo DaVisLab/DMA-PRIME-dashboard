@@ -142,7 +142,7 @@ export function updateGeographicOptions(
     `#${view}-geographic-unit-selector`,
     `${view}-geographic-unit-option`,
     availableGeographicUnits,
-    metadata.region_sizes,
+    { ...metadata.region_sizes, hsa: "Health-Service Area (Hsa)" },
   );
 
   ensureSelectedValue(

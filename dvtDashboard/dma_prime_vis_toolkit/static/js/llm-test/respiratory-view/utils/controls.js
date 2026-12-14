@@ -3,6 +3,7 @@ import {
   applyRespiratoryOptionRestrictions,
   getCurrentControlState,
   resolveRespiratoryControlState,
+  sortGeographicUnitOptions,
 } from "./controlState_utils.js";
 
 await Promise.allSettled([
@@ -109,17 +110,36 @@ function _controlDependecyTest(popEl, geoEl, outEl, disEl) {
       return;
     }
 
-    // 2) geographic unit: only SC
     geoEl.querySelectorAll("sl-option").forEach((opt) => {
-      if (opt.value === "facility") {
+      if (
+        opt.value === "state" ||
+        opt.value === "facility" ||
+        opt.value === "region"
+      ) {
+        opt.style.display = "";
+      } else {
+        opt.style.display = "none";
+      }
+    });
+    sortGeographicUnitOptions(geoEl);
+
+    popEl.querySelectorAll("sl-option").forEach((opt) => {
+      if (
+        (geoEl.value === "facility" && opt.value === "health_system") ||
+        (geoEl.value !== "facility" && opt.value === "general_population")
+      ) {
         opt.style.display = "";
       } else {
         opt.style.display = "none";
       }
     });
 
-    popEl.querySelectorAll("sl-option").forEach((opt) => {
-      if (opt.value === "health_system") {
+    outEl.querySelectorAll("sl-option").forEach((opt) => {
+      if (
+        (geoEl.value === "facility" && opt.value === "all_encounters") ||
+        (geoEl.value !== "facility" &&
+          opt.value === "inpatient_hospitalizations")
+      ) {
         opt.style.display = "";
       } else {
         opt.style.display = "none";
@@ -158,6 +178,7 @@ function _controlDependecyTest(popEl, geoEl, outEl, disEl) {
         opt.style.display = "none";
       }
     });
+    sortGeographicUnitOptions(geoEl);
 
     outEl.querySelectorAll("sl-option").forEach((opt) => {
       // console.log(opt.value);

@@ -10,6 +10,7 @@ export {
   drawTooltip,
   drawAggregation,
   drawLargeAggregation,
+  showSimpleGeoTooltip,
   changeDataColumn,
   update,
 };
@@ -31,6 +32,7 @@ var icons = {
 
 var selectedItems = {
   region: undefined,
+  hoverRegion: undefined,
   icons: [],
   diseases: [
     "adenovirus",
@@ -58,6 +60,17 @@ var selectedItems = {
   ],
   dataVersion: 0,
 };
+
+const MAP_CENTER = [-81, 33.65];
+const MAP_ZOOM = 7;
+const MAP_MIN_ZOOM = 2;
+const MAP_MAX_ZOOM = 11;
+const MAP_BOUNDS = [
+  [-90.0, 26.0],
+  [-72.0, 40.0],
+];
+const BAR_CHART_FILL = "#8a929b";
+const BAR_CHART_LABEL = "#5f6b76";
 
 var choroplethColorMap = d3
   .scaleLinear()
@@ -111,8 +124,15 @@ const map = new maplibregl.Map({
   container: mapDiv,
   style:
     "https://basemaps.cartocdn.com/gl/positron-nolabels-gl-style/style.json",
-  center: [-81, 33.65],
-  zoom: 7,
+  center: MAP_CENTER,
+  zoom: MAP_ZOOM,
+  minZoom: MAP_MIN_ZOOM,
+  maxZoom: MAP_MAX_ZOOM,
+  maxBounds: MAP_BOUNDS,
+  bearing: 0,
+  pitch: 0,
+  dragRotate: false,
+  pitchWithRotate: false,
 });
 
 await map.once("load", (d) => {
@@ -130,6 +150,18 @@ const deckOverlay = new MapboxOverlay({
 
 map.addControl(deckOverlay);
 map.addControl(new maplibregl.NavigationControl());
+
+function lockMapNavigation() {
+  map.setMinZoom(MAP_MIN_ZOOM);
+  map.setMaxZoom(MAP_MAX_ZOOM);
+  map.setMaxBounds(MAP_BOUNDS);
+  map.setMaxPitch(0);
+  map.dragRotate.disable();
+  map.touchZoomRotate.disableRotation();
+  map.keyboard.disableRotation?.();
+}
+
+lockMapNavigation();
 
 await Promise.allSettled([
   // wait for following to be defined/load in
@@ -157,7 +189,6 @@ document.adoptedStyleSheets = [styleSheet];
 changeDataColumn();
 
 function redraw() {
-  console.log(regionData);
   // 1) Recompute the Count/Rate color scale from the actual data:
   createCountRateChoropleth(regionData);
 
@@ -190,6 +221,7 @@ function redraw() {
           selectedItems.dataVersion,
         ],
       },
+      onHover: showSimpleGeoTooltip,
     }),
     new GeoJsonLayer({
       id: "region_highlight",
@@ -198,7 +230,7 @@ function redraw() {
       stroked: true,
       filled: false,
       pointType: "circle+text",
-      pickable: true,
+      pickable: false,
       lineWidthMinPixels: 0.5,
       getLineWidth: 1000,
       getLineColor: [128, 128, 128],
@@ -208,6 +240,25 @@ function redraw() {
         data: selectedItems.region
           ? selectedItems.region.properties.identifier
           : selectedItems.region,
+      },
+    }),
+    new GeoJsonLayer({
+      id: "region_hover_highlight",
+      depthTest: false,
+      data: selectedItems.hoverRegion,
+      stroked: true,
+      filled: false,
+      pointType: "circle+text",
+      pickable: false,
+      lineWidthMinPixels: 1.25,
+      getLineWidth: 1000,
+      getLineColor: [32, 32, 32],
+      getPointRadius: 4,
+      getTextSize: 12,
+      updateTriggers: {
+        data: selectedItems.hoverRegion
+          ? selectedItems.hoverRegion.properties.identifier
+          : selectedItems.hoverRegion,
       },
     }),
     new GeoJsonLayer({
@@ -608,10 +659,11 @@ function drawTooltip(dataObject) {
     popup.remove();
     return;
   }
+  const timeFrame = mapTimeSwitch.value;
 
   // 2) Compute "latest" and "previous" values (for percent‐change),
-  const latestDatum = getLatestDatum(dataObject, mapTimeSwitch.value).data;
-  const prevDatum = getLastWeekDatum(dataObject, mapTimeSwitch.value).data;
+  const latestDatum = getLatestDatum(dataObject, timeFrame).data;
+  const prevDatum = getLastWeekDatum(dataObject, timeFrame).data;
 
   // 3) Build a percent‐change label
   let percentLabel;
@@ -628,9 +680,8 @@ function drawTooltip(dataObject) {
     percentLabel = `Change: ${sign}${rounded} %`;
   }
 
-  // 4) Grab the entire time series for the bar chart,
-  //    forcing weekly data regardless of the selector.
-  const thisData = getData(dataObject, "weekly");
+  // 4) Grab the selected time series for the bar chart.
+  const thisData = getData(dataObject, timeFrame);
 
   // 5) Build the "Encounters ... from X to Y: N" string
   let encounterString = d3
@@ -639,8 +690,6 @@ function drawTooltip(dataObject) {
     .html();
 
   encounterString += " from ";
-  console.log(regionData);
-
   const endDate = parseDate(regionData.metadata.end_date);
   const fmt = d3.timeFormat("%b %d, %Y");
 
@@ -672,6 +721,9 @@ function drawTooltip(dataObject) {
   } else {
     encounterString += lastVal;
   }
+  thisData.data = thisData.data.slice(-getAggregationHistoryLimit(timeFrame));
+  thisData.other = thisData.other.slice(-getAggregationHistoryLimit(timeFrame));
+  encounterString = buildAggregationSubtitle(thisData, timeFrame, true);
 
   // 6) Prepare dimensions and clear existing tooltip
   var width = mapDiv.clientWidth;
@@ -720,7 +772,7 @@ function drawTooltip(dataObject) {
   }
 
   // 7a-2) If there's no data on map, say no data and return
-  if (getData(dataObject, mapTimeSwitch.value).data.length < 1) {
+  if (thisData.data.length < 1) {
     ttpDiv.append("p").html("No Data");
     return;
   }
@@ -750,9 +802,10 @@ function drawTooltip(dataObject) {
     .attr("width", mapTooltipWidth)
     .attr("height", mapTooltipHeight);
 
-  thisData.data = thisData.data.slice(thisData.data.length - 1 - 18 * 4);
-  thisData.other = thisData.other.slice(thisData.other.length - 1 - 18 * 4);
-  createBarGraph(ttpSVG, thisData, regionData.metadata);
+  createBarGraph(ttpSVG, thisData, regionData.metadata, {
+    timeFrame,
+    showInternalLabels: false,
+  });
 
   // Add expand button to popup (like respiratory)
   var expandPopupButton = d3
@@ -788,12 +841,12 @@ function drawTooltip(dataObject) {
   ttpLegendGroupItem
     .append("sl-icon")
     .attr("name", "square-fill")
-    .style("color", "var(--sl-color-neutral-1000)");
+    .style("color", BAR_CHART_FILL);
   ttpLegendGroupItem
     .append("p")
     .attr("class", "tooltip-label")
     .attr("font-size", "var(--sl-font-size-small)")
-    .attr("color", "var(--sl-color-neutral-1000)")
+    .style("color", BAR_CHART_LABEL)
     .text(
       d3
         .select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`)
@@ -817,66 +870,283 @@ function drawTooltip(dataObject) {
   }
 }
 
+function getAggregationPeriodDays(timeFrame) {
+  return {
+    weekly: 7,
+    monthly: 28,
+    yearly: 52 * 7,
+  }[timeFrame] || 7;
+}
+
+function getAggregationTimeLabels(timeFrame) {
+  return {
+    weekly: { adjective: "Weekly", noun: "Week" },
+    monthly: { adjective: "Monthly", noun: "Month" },
+    yearly: { adjective: "Yearly", noun: "Year" },
+  }[timeFrame] || { adjective: "Weekly", noun: "Week" };
+}
+
+function getAggregationHistoryLimit(timeFrame) {
+  return {
+    weekly: 18 * 4 + 1,
+    monthly: 18 + 1,
+    yearly: 10,
+  }[timeFrame] || 18 * 4 + 1;
+}
+
+function getAggregationPeriodRange(anchorDate, timeFrame) {
+  const periodDays = getAggregationPeriodDays(timeFrame);
+  return {
+    start: d3.timeDay.offset(anchorDate, -(periodDays - 7)),
+    end: d3.timeDay.offset(anchorDate, 6),
+  };
+}
+
+function formatAggregationValue(value) {
+  const numericValue = Number(value);
+  if (!Number.isFinite(numericValue)) {
+    return "N/A";
+  }
+  if (mapRateSwitch.value == "rate") {
+    return `${Math.round(numericValue * 1000) / 1000} (per 1000 people)`;
+  }
+  return `${numericValue}`;
+}
+
+function buildAggregationSubtitle(thisData, timeFrame, multiline = true) {
+  const outcomeLabel = d3
+    .select(mapOutcomeVariableSelector)
+    .select(`*[value="${mapOutcomeVariableSelector.value}"]`)
+    .html();
+  const timeLabels = getAggregationTimeLabels(timeFrame);
+  const dateFormat = d3.timeFormat("%b %d, %Y");
+  const separator = multiline ? "<br/>" : " · ";
+
+  if (!thisData.data.length) {
+    return `${timeLabels.adjective} ${outcomeLabel}: N/A`;
+  }
+
+  const latestAnchorDate = parseDate(regionData.metadata.end_date);
+  const firstAnchorDate = d3.timeDay.offset(
+    latestAnchorDate,
+    -getAggregationPeriodDays(timeFrame) * (thisData.data.length - 1),
+  );
+  const chartRange = getAggregationPeriodRange(firstAnchorDate, timeFrame);
+  const latestRange = getAggregationPeriodRange(latestAnchorDate, timeFrame);
+
+  return `${timeLabels.adjective} ${outcomeLabel} shown from ${dateFormat(
+    chartRange.start,
+  )} to ${dateFormat(chartRange.end)}${separator}Latest ${
+    timeLabels.noun
+  }: ${dateFormat(latestRange.start)} to ${dateFormat(
+    latestRange.end,
+  )}: ${formatAggregationValue(thisData.data.at(-1))}`;
+}
+
+function getSelectedOptionLabel(selector, value) {
+  const selectedOption = d3.select(selector).select(`*[value="${value}"]`);
+  if (selectedOption.empty()) {
+    return value;
+  }
+
+  return selectedOption.text().trim() || selectedOption.html() || value;
+}
+
+function formatTitleCase(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+
+  return value
+    .toString()
+    .split(" ")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function getRegionTooltipLines(feature) {
+  const properties = feature.properties || {};
+  const regionLabel =
+    mapRegionSelector.value == "zcta"
+      ? "ZCTA"
+      : getSelectedOptionLabel(mapRegionSelector, mapRegionSelector.value);
+  const identifier =
+    properties.identifier ||
+    properties.id ||
+    properties.ZCTA ||
+    properties.NAME ||
+    properties.Region ||
+    "N/A";
+  const lines = [`${regionLabel}: ${identifier}`];
+
+  if (mapRegionSelector.value == "zcta" && properties.county) {
+    lines.push(`County: ${formatTitleCase(properties.county)}`);
+  }
+
+  return lines;
+}
+
+function formatPercentChangeValue(feature, timeFrame) {
+  const latest = Number(getLatestDatum(feature, timeFrame).data);
+  const previous = Number(getLastWeekDatum(feature, timeFrame).data);
+  const outcomeLabel = getSelectedOptionLabel(
+    mapOutcomeVariableSelector,
+    mapOutcomeVariableSelector.value,
+  );
+
+  if (!Number.isFinite(latest) || !Number.isFinite(previous)) {
+    return "N/A";
+  }
+  if (previous === 0 && latest === 0) {
+    return "0%";
+  }
+  if (previous === 0 && latest > 0) {
+    return `New ${outcomeLabel}`;
+  }
+
+  const percentChange = ((latest - previous) / Math.abs(previous)) * 100;
+  const rounded = Math.round(percentChange * 10) / 10;
+  const sign = rounded >= 0 ? "+" : "";
+  return `${sign}${rounded}%`;
+}
+
+function getCurrentMapTooltipMetric(feature, timeFrame) {
+  const outcomeLabel = getSelectedOptionLabel(
+    mapOutcomeVariableSelector,
+    mapOutcomeVariableSelector.value,
+  );
+
+  if (mapRateSwitch.value == "percent") {
+    return {
+      label: "Percent Change",
+      value: formatPercentChangeValue(feature, timeFrame),
+    };
+  }
+
+  return {
+    label: mapRateSwitch.value == "rate" ? `${outcomeLabel} Rate` : outcomeLabel,
+    value: formatAggregationValue(getLatestDatum(feature, timeFrame).data),
+  };
+}
+
+function getCurrentMapTooltipDateLabel(timeFrame) {
+  const dateFormat = d3.timeFormat("%b %d, %Y");
+  const latestRange = getAggregationPeriodRange(
+    parseDate(regionData.metadata.end_date),
+    timeFrame,
+  );
+
+  return `${getAggregationTimeLabels(timeFrame).noun}: ${dateFormat(
+    latestRange.start,
+  )} to ${dateFormat(latestRange.end)}`;
+}
+
+function clampTooltipPosition(value, min, max) {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+function getFeatureIdentifier(feature) {
+  const properties = feature?.properties || {};
+  return (
+    properties.identifier ||
+    properties.id ||
+    properties.ZCTA ||
+    properties.NAME ||
+    properties.Region ||
+    undefined
+  );
+}
+
+function setHoverRegion(feature) {
+  const currentIdentifier = getFeatureIdentifier(selectedItems.hoverRegion);
+  const nextIdentifier = getFeatureIdentifier(feature);
+
+  if (currentIdentifier === nextIdentifier) {
+    return;
+  }
+
+  selectedItems.hoverRegion = feature;
+  redraw();
+}
+
+function positionSimpleGeoTooltip(tooltip, info) {
+  const parent = mapDiv.parentElement || tooltip.parentElement;
+  const parentRect = parent.getBoundingClientRect();
+  const mapRect = mapDiv.getBoundingClientRect();
+  const tooltipRect = tooltip.getBoundingClientRect();
+  const margin = 6;
+  const gap = 28;
+  const left =
+    mapRect.left - parentRect.left + info.x - tooltipRect.width / 2;
+  const top = mapRect.top - parentRect.top + info.y - tooltipRect.height - gap;
+
+  tooltip.style.left = `${clampTooltipPosition(
+    left,
+    margin,
+    parentRect.width - tooltipRect.width - margin,
+  )}px`;
+  tooltip.style.top = `${clampTooltipPosition(
+    top,
+    margin,
+    parentRect.height - tooltipRect.height - margin,
+  )}px`;
+}
+
+function showSimpleGeoTooltip(info) {
+  const tooltip = document.getElementById("geo-tooltip");
+
+  if (!tooltip) {
+    return;
+  }
+
+  if (!info?.picked || !info.object) {
+    tooltip.style.display = "none";
+    setHoverRegion(undefined);
+    return;
+  }
+
+  setHoverRegion(info.object);
+
+  const timeFrame = mapTimeSwitch.value;
+  const metric = getCurrentMapTooltipMetric(info.object, timeFrame);
+  const tooltipLines = [
+    ...getRegionTooltipLines(info.object),
+    getCurrentMapTooltipDateLabel(timeFrame),
+    `${metric.label}: ${metric.value}`,
+  ];
+
+  tooltip.innerText = tooltipLines.join("\n");
+  tooltip.style.display = "block";
+  tooltip.style.whiteSpace = "pre-line";
+  tooltip.style.maxWidth = "min(360px, calc(100% - 12px))";
+  positionSimpleGeoTooltip(tooltip, info);
+}
+
 function drawAggregation() {
   var diseases = selectedItems.diseases;
+
   if (diseases.length > 0) {
     d3.select(aggregatedDiseaseHistoryContainer).style("display", "initial");
-    var thisData = getData(stateFeature, "weekly");
+    const timeFrame = mapTimeSwitch.value;
+    var thisData = getData(stateFeature, timeFrame);
 
     aggregatedDiseaseHistoryTitle.innerHTML = `State Wide ${d3
       .select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`)
       .html()}`;
 
-    var encounterString = d3
-      .select(mapOutcomeVariableSelector)
-      .select(`*[value="${mapOutcomeVariableSelector.value}"]`)
-      .html();
-
-    encounterString += " from ";
-    var thisWeek = parseDate(regionData.metadata.end_date);
-    switch (mapTimeSwitch.value) {
-      case "weekly":
-        var formatDate = d3.timeFormat("%b %d, %Y");
-        encounterString += `${formatDate(thisWeek)} to<br/>${formatDate(
-          d3.timeDay.offset(thisWeek, 6),
-        )}`;
-        break;
-      case "monthly":
-        var startWeek = d3.timeDay.offset(thisWeek, -4 * 7);
-        var formatDate = d3.timeFormat("%b %d, %y");
-        encounterString += `${formatDate(startWeek)} to<br/>${formatDate(
-          d3.timeDay.offset(thisWeek, 6),
-        )}`;
-        break;
-      case "yearly":
-        var startWeek = d3.timeDay.offset(thisWeek, -52 * 7);
-        var formatDate = d3.timeFormat("%b %d, %y");
-        encounterString += `${formatDate(startWeek)} to<br/>${formatDate(
-          d3.timeDay.offset(thisWeek, 6),
-        )}`;
-        break;
-    }
-    encounterString += ": ";
-    var val = thisData.data.at(-1);
-    if (val) {
-      if (mapRateSwitch.value == "rate") {
-        val = Math.round(val * 1000) / 1000;
-        encounterString += `${val} (per 1000 people)`;
-      } else {
-        encounterString += val;
-      }
-    } else {
-      encounterString += "N/A";
-    }
-    aggregatedDiseaseHistorySubtitle.innerHTML = encounterString;
-
     var aggSVG = d3.select(aggregatedDiseaseHistory);
     aggSVG.html("");
 
-    thisData.data = thisData.data.slice(thisData.data.length - 1 - 18 * 4);
-    thisData.other = thisData.other.slice(thisData.other.length - 1 - 18 * 4);
+    const aggregationHistoryLimit = getAggregationHistoryLimit(timeFrame);
+    thisData.data = thisData.data.slice(-aggregationHistoryLimit);
+    thisData.other = thisData.other.slice(-aggregationHistoryLimit);
+    aggregatedDiseaseHistorySubtitle.innerHTML = buildAggregationSubtitle(
+      thisData,
+      timeFrame,
+      true,
+    );
 
-    createBarGraph(aggSVG, thisData, regionData.metadata);
+    createBarGraph(aggSVG, thisData, regionData.metadata, { timeFrame });
   } else {
     d3.select(aggregatedDiseaseHistoryContainer).style("display", "none");
   }
@@ -1098,10 +1368,11 @@ function drawLargeTooltip(dataObject) {
   if (!dataObject) {
     return;
   }
+  const timeFrame = mapTimeSwitch.value;
 
   // 2) Compute "latest" and "previous" values (for percent‐change),
-  const latestDatum = getLatestDatum(dataObject, mapTimeSwitch.value).data;
-  const prevDatum = getLastWeekDatum(dataObject, mapTimeSwitch.value).data;
+  const latestDatum = getLatestDatum(dataObject, timeFrame).data;
+  const prevDatum = getLastWeekDatum(dataObject, timeFrame).data;
 
   // 3) Build a percent‐change label
   let percentLabel;
@@ -1118,9 +1389,8 @@ function drawLargeTooltip(dataObject) {
     percentLabel = `Change: ${sign}${rounded} %`;
   }
 
-  // 4) Grab the entire time series for the bar chart,
-  //    forcing weekly data regardless of the selector.
-  const thisData = getData(dataObject, "weekly");
+  // 4) Grab the selected time series for the bar chart.
+  const thisData = getData(dataObject, timeFrame);
 
   // 5) Build the "Encounters ... from X to Y: N" string
   let encounterString = d3
@@ -1160,6 +1430,7 @@ function drawLargeTooltip(dataObject) {
   } else {
     encounterString += lastVal;
   }
+  encounterString = buildAggregationSubtitle(thisData, timeFrame, false);
 
   // 6) Prepare dimensions and clear existing tooltip
   // Use a fixed, compact size for large tooltip
@@ -1201,7 +1472,7 @@ function drawLargeTooltip(dataObject) {
         }`,
       );
   }
-  if (getData(dataObject, mapTimeSwitch.value).data.length < 1) {
+  if (thisData.data.length < 1) {
     ttpDiv.append("p").html("No Data");
     return;
   }
@@ -1220,6 +1491,8 @@ function drawLargeTooltip(dataObject) {
     .attr("class", "tooltip-outer-svg");
   createBarGraph(ttpSVG, thisData, regionData.metadata, {
     isLargeTooltip: true,
+    timeFrame,
+    showInternalLabels: false,
   });
 
   var ttpLegend = ttpDiv.append("div").attr("id", "large-tooltip-legend");
@@ -1229,12 +1502,12 @@ function drawLargeTooltip(dataObject) {
   ttpLegendGroupItem
     .append("sl-icon")
     .attr("name", "square-fill")
-    .style("color", "var(--sl-color-neutral-1000)");
+    .style("color", BAR_CHART_FILL);
   ttpLegendGroupItem
     .append("p")
     .attr("class", "tooltip-label")
     .attr("font-size", "var(--sl-font-size-large)")
-    .attr("color", "var(--sl-color-neutral-1000)")
+    .style("color", BAR_CHART_LABEL)
     .text(
       d3
         .select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`)
@@ -1259,58 +1532,26 @@ function drawLargeTooltip(dataObject) {
 }
 
 function drawLargeAggregation() {
-  var thisData = getData(stateFeature, "weekly");
+  const timeFrame = mapTimeSwitch.value;
+  var thisData = getData(stateFeature, timeFrame);
 
   aggregatedDiseaseHistoryLargeTitle.innerHTML = `State Wide ${d3
     .select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`)
     .html()}`;
 
-  var encounterString = d3
-    .select(mapOutcomeVariableSelector)
-    .select(`*[value="${mapOutcomeVariableSelector.value}"]`)
-    .html();
-  encounterString += " from ";
-  var thisWeek = parseDate(regionData.metadata.end_date);
-  switch (mapTimeSwitch.value) {
-    case "weekly":
-      var formatDate = d3.timeFormat("%b %d, %Y");
-      encounterString += `${formatDate(thisWeek)} to ${formatDate(
-        d3.timeDay.offset(thisWeek, 6),
-      )}`;
-      break;
-    case "monthly":
-      var startWeek = d3.timeDay.offset(thisWeek, -4 * 7);
-      var formatDate = d3.timeFormat("%b %d, %y");
-      encounterString += `${formatDate(startWeek)} to ${formatDate(
-        d3.timeDay.offset(thisWeek, 6),
-      )}`;
-      break;
-    case "yearly":
-      var startWeek = d3.timeDay.offset(thisWeek, -52 * 7);
-      var formatDate = d3.timeFormat("%b %d, %y");
-      encounterString += `${formatDate(startWeek)} to ${formatDate(
-        d3.timeDay.offset(thisWeek, 6),
-      )}`;
-      break;
-  }
-  encounterString += ": ";
-  var val = thisData.data.at(-1);
-  if (val) {
-    if (mapRateSwitch.value == "rate") {
-      val = Math.round(val * 1000) / 1000;
-      encounterString += `${val} (per 1000 people)`;
-    } else {
-      encounterString += val;
-    }
-  } else {
-    encounterString += "N/A";
-  }
-  aggregatedDiseaseHistoryLargeSubtitle.innerHTML = encounterString;
+  aggregatedDiseaseHistoryLargeSubtitle.innerHTML = buildAggregationSubtitle(
+    thisData,
+    timeFrame,
+    false,
+  );
 
   var svg = d3.select(aggregatedDiseaseHistoryLargeSvg);
   svg.html("");
 
-  createBarGraph(svg, thisData, regionData.metadata, { isLargeTooltip: true });
+  createBarGraph(svg, thisData, regionData.metadata, {
+    isLargeTooltip: true,
+    timeFrame,
+  });
 }
 
 async function changeDataColumn() {
@@ -1335,6 +1576,7 @@ async function changeDataColumn() {
         d.properties.identifier == selectedItems.region.properties.identifier,
     );
   }
+  selectedItems.hoverRegion = undefined;
 
   update();
 }

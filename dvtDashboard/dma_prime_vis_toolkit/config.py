@@ -5,6 +5,7 @@ GEOJSON_FILES = {
 }
 
 SPATIAL_UNITS = {"state", "region", "county", "zcta", "facility"}
+RESPIRATORY_SPATIAL_UNITS = SPATIAL_UNITS | {"hsa"}
 
 DATA_DASHBOARDS = [
     "respiratory",

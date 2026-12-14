@@ -1,0 +1,58 @@
+<sl-tab
+  id="{{ panel.name }}-tab"
+  slot="nav"
+  panel="{{ panel.name }}"
+  {%
+  if
+  panel.active
+  %}active{%
+  endif
+  %}
+>
+  {{ panel.displayName }}
+</sl-tab>
+
+<sl-tab-panel name="{{ panel.name }}" id="{{ panel.name }}-panel">
+  <div id="mobile-health-allocation-content" class="fill-height fill-width">
+    <iframe
+      id="mobile-health-allocation-frame"
+      title="MHC Placement Decision"
+      loading="lazy"
+      referrerpolicy="same-origin"
+      allowfullscreen
+    ></iframe>
+  </div>
+</sl-tab-panel>
+
+<script>
+  (() => {
+    const configuredUrl = {{ metadata.get("mobile_health_allocation_url", "") | tojson }};
+    const localHosts = new Set(["localhost", "127.0.0.1", "::1"]);
+    const allocationUrl = new URL(
+                        "/mobile-health-allocation/",
+                        window.location.origin
+                      ).toString();
+    const panelName = "{{ panel.name }}";
+    const frame = document.getElementById("mobile-health-allocation-frame");
+
+    function loadAllocationFrame() {
+      if (frame.dataset.loaded === "true") {
+        return;
+      }
+
+      frame.src = allocationUrl;
+      frame.dataset.loaded = "true";
+    }
+
+    document.getElementById("nav-bar")?.addEventListener("sl-tab-show", (event) => {
+      if (event.detail.name === panelName) {
+        loadAllocationFrame();
+      }
+    });
+
+    // The tab panel's active property is not ready until Shoelace initializes.
+    if ({{ panel.active | tojson }}) {
+      loadAllocationFrame();
+    }
+  })();
+</script>

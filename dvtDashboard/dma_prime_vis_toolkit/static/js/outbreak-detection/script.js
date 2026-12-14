@@ -42,7 +42,21 @@ function fixCoord(coord) {
 }
 
 function createBarGraph(svg, data, metadata, options = {}) {
-  const isLargeTooltip = options && options.isLargeTooltip;
+  const optionBag =
+    options && typeof options === "object" && !Array.isArray(options)
+      ? options
+      : {};
+  const isLargeTooltip = optionBag.isLargeTooltip;
+  const timeFrame = optionBag.timeFrame || "weekly";
+  const showInternalLabels = optionBag.showInternalLabels !== false;
+  const periodDaysByTimeFrame = {
+    weekly: 7,
+    monthly: 28,
+    yearly: 52 * 7,
+  };
+  const periodDays = periodDaysByTimeFrame[timeFrame] || 7;
+  const barFill = "#8a929b";
+  const barHoverFill = "#5f6b76";
   var panelType = mapRateSwitch.value;
 
   var height = svg.node().clientHeight;
@@ -66,16 +80,21 @@ function createBarGraph(svg, data, metadata, options = {}) {
     let dataShapeBBox = thisDataPointShape.getBBox();
 
     // console.log(groupStartDate);
-    let date = d3.timeDay.offset(
+    let anchorDate = d3.timeDay.offset(
       groupStartDate,
-      7 *
+      periodDays *
         [...event.target.parentElement.childNodes].findIndex(
           (d) => d == event.target
         )
     );
+    let date = d3.timeDay.offset(anchorDate, -(periodDays - 7));
 
-    let dateStr = d3.timeFormat("%b %d")(date);
-    let endDateSte = d3.timeFormat("%b %d, %Y")(d3.timeDay.offset(date, 7 - 1));
+    let dateStr = d3.timeFormat(
+      timeFrame === "yearly" ? "%b %d, %Y" : "%b %d",
+    )(date);
+    let endDateSte = d3.timeFormat("%b %d, %Y")(
+      d3.timeDay.offset(anchorDate, 7 - 1)
+    );
 
     let value = d3.select(thisDataPointShape).datum();
     let valueStr, valueTypeStr;
@@ -132,17 +151,29 @@ function createBarGraph(svg, data, metadata, options = {}) {
       .attr("height", boxHeight)
       .attr("width", boxWidth + 10)
       .attr("rx", 2)
-      .attr("fill", unknownColor)
-      .attr("opacity", 0.5)
+      .attr("fill", "#ffffff")
+      .attr("stroke", "#8a929b")
+      .attr("stroke-width", 1)
+      .attr("opacity", 0.96)
       .attr("transform", `translate(-5, ${-0.75 * em - 2.5})`);
+
+    const tooltipWidth = Number(dataPointTTPBackground.attr("width"));
+    const tooltipTopOffset = -0.75 * em - 2.5;
+    const tooltipPadding = 4;
+    const [mouseX, mouseY] = d3.pointer(event, svg.node());
+    const tooltipGap = 8;
+    const rawX = mouseX - tooltipWidth / 2;
+    const maxX = Math.max(tooltipPadding, width - tooltipWidth + 5);
+    const tooltipX = Math.min(Math.max(rawX, tooltipPadding), maxX);
+
+    const rawY = mouseY - tooltipGap - boxHeight - tooltipTopOffset;
+    const minY = tooltipPadding - tooltipTopOffset;
+    const maxY = Math.max(minY, height - boxHeight - tooltipTopOffset - 4);
+    const tooltipY = Math.min(Math.max(rawY, minY), maxY);
 
     dataPointTTP.attr(
       "transform",
-      `translate(${
-        dataShapeBBox.x +
-        dataShapeBBox.width / 2 -
-        dataPointTTPBackground.attr("width") / 2
-      }, ${dataShapeBBox.y - 0.75 * em})`
+      `translate(${tooltipX}, ${tooltipY})`
     );
   }
 
@@ -155,11 +186,15 @@ function createBarGraph(svg, data, metadata, options = {}) {
   };
 
   var minMaxVal = panelType == "rate" ? 1000.0 / data.population : 1;
-  var maxVal = d3.max(data.data) ? d3.max(data.data) : minMaxVal;
+  var numericData = data.data.map((d) => +d).filter(Number.isFinite);
+  var minVal = d3.min(numericData);
+  var maxVal = d3.max(numericData);
+  var yMin = Math.min(0, minVal ?? 0);
+  var yMax = Math.max(minMaxVal, maxVal ?? minMaxVal);
 
   var yScale = d3
     .scaleLinear()
-    .domain([0, maxVal])
+    .domain([yMin, yMax])
     .nice()
     .range([height - margins.bottom, margins.top]);
 
@@ -194,17 +229,22 @@ function createBarGraph(svg, data, metadata, options = {}) {
   // console.log(end_date);
 
   // console.log(start_date);
-  var start_date = d3.timeDay.offset(end_date, -(7 * (data.data.length - 1)));
+  var start_date = d3.timeDay.offset(
+    end_date,
+    -(periodDays * (data.data.length - 1))
+  );
+  const plotWidth = Math.max(0, width - (margins.left + margins.right));
+  const barCellWidth = data.data.length > 0 ? plotWidth / data.data.length : 0;
+  const barUnitWidth = Math.max(0, barCellWidth * 0.82);
+  const xRangeStart = margins.left + barCellWidth / 2;
+  const xRangeEnd = width - margins.right - barCellWidth / 2;
   var xScale = d3
     .scaleTime()
     .domain([start_date, end_date])
-    .range([margins.left, width - margins.right])
+    .range([xRangeStart, xRangeEnd])
     .nice();
 
-  console.log(data.data);
-
-  const barUnitWidth =
-    (width - (margins.left + margins.right)) / data.data.length;
+  const zeroY = yScale(0);
 
   graphSVG
     .append("g")
@@ -214,23 +254,44 @@ function createBarGraph(svg, data, metadata, options = {}) {
     .append("rect")
     .attr("x", (d, i) => {
       // console.log(d3.timeDay.offset(start_date, 7 * i));
-      return xScale(d3.timeDay.offset(start_date, 7 * i)) - barUnitWidth / 2;
+      return (
+        xScale(d3.timeDay.offset(start_date, periodDays * i)) -
+        barUnitWidth / 2
+      );
     })
-    .attr("y", (d) => yScale(d))
-    .attr("height", (d) => yScale(0) - yScale(d))
+    .attr("y", (d) => {
+      const value = Number.isFinite(+d) ? +d : 0;
+      return Math.min(yScale(value), zeroY);
+    })
+    .attr("height", (d) => {
+      const value = Number.isFinite(+d) ? +d : 0;
+      return Math.max(0, Math.abs(zeroY - yScale(value)));
+    })
     .attr("width", barUnitWidth)
-    .attr("fill", "var(--sl-color-neutral-1000)")
+    .attr("rx", Math.min(2, Math.max(0, barUnitWidth / 4)))
+    .attr("fill", barFill)
     .on("mouseover", function (event, d) {
       if (!isNaN(d)) {
         createDataPointTooltip(event, start_date);
       }
 
-      d3.select(this).style("stroke", "red").style("stroke-width", "1px");
+      d3.select(this)
+        .attr("fill", barHoverFill)
+        .style("stroke", "#3f4852")
+        .style("stroke-width", "1px");
+    })
+    .on("mousemove", function (event, d) {
+      if (!isNaN(d)) {
+        createDataPointTooltip(event, start_date);
+      }
     })
     .on("mouseout", function () {
       dataPointTTP.html("");
 
-      d3.select(this).style("stroke", "red").style("stroke-width", "0px");
+      d3.select(this)
+        .attr("fill", barFill)
+        .style("stroke", "#3f4852")
+        .style("stroke-width", "0px");
       // dataPointTTP.html("")
     });
 
@@ -277,26 +338,28 @@ function createBarGraph(svg, data, metadata, options = {}) {
     leftLabelOffset = 0.5 * em;
   }
 
-  yAxis
-    .append("text")
-    .attr(
-      "transform",
-      `translate(${leftLabelOffset},${
-        (yScale.range()[0] + yScale.range()[1]) / 2
-      })rotate(-90)`
-    )
-    .attr("text-anchor", "middle")
-    .attr("fill", "var(--sl-color-neutral-1000)")
-    .text(
-      d3.select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`).html()
-    );
+  if (showInternalLabels) {
+    yAxis
+      .append("text")
+      .attr(
+        "transform",
+        `translate(${leftLabelOffset},${
+          (yScale.range()[0] + yScale.range()[1]) / 2
+        })rotate(-90)`
+      )
+      .attr("text-anchor", "middle")
+      .attr("fill", "var(--sl-color-neutral-1000)")
+      .text(
+        d3
+          .select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`)
+          .html()
+      );
+  }
 
-  // Always show all years, slant labels for both tooltips
+  // Keep x-axis labels readable for the temporal resolution being plotted.
   let ticks = d3.timeMonth.every(1);
-  // console.log(xScale)
-  // console.log(ticks)
   let ticksFormat = d3.timeFormat("%b %y");
-  if (isLargeTooltip) {
+  if (timeFrame === "yearly" || isLargeTooltip) {
     ticks = d3.timeYear.every(1);
     ticksFormat = d3.timeFormat("%Y");
   }
@@ -322,7 +385,7 @@ function createBarGraph(svg, data, metadata, options = {}) {
 
     const line = d3
       .line()
-      .x((_, i) => xScale(d3.timeDay.offset(start_date, 7 * i)))
+      .x((_, i) => xScale(d3.timeDay.offset(start_date, periodDays * i)))
       .y((d) => yScale2(d));
 
     percentageGroup
@@ -339,17 +402,19 @@ function createBarGraph(svg, data, metadata, options = {}) {
     } else {
       rightLabelOffset = 0.5 * em;
     }
-    yAxis2
-      .append("text")
-      .attr(
-        "transform",
-        `translate(${width - rightLabelOffset},${
-          (yScale2.range()[0] + yScale2.range()[1]) / 2
-        })rotate(90)`
-      )
-      .attr("text-anchor", "middle")
-      .attr("fill", secondaryColor)
-      .text("Percent Positive Tests");
+    if (showInternalLabels) {
+      yAxis2
+        .append("text")
+        .attr(
+          "transform",
+          `translate(${width - rightLabelOffset},${
+            (yScale2.range()[0] + yScale2.range()[1]) / 2
+          })rotate(90)`
+        )
+        .attr("text-anchor", "middle")
+        .attr("fill", secondaryColor)
+        .text("Percent Positive Tests");
+    }
 
     // Restore the right y-axis with red ticks and percent labels
     var yAxis2Axis = yAxis2
@@ -363,44 +428,48 @@ function createBarGraph(svg, data, metadata, options = {}) {
     yAxis2Axis.selectAll("line,path").style("stroke", secondaryColor);
   }
 
-  // Restore original legend position: top left, stacked vertically
-  var legend = svg.append("g").attr("class", "legend");
-  legend.attr("transform", `translate(${xScale.range()[0] + 0.5 * em}, 0)`);
-  var posTest = legend.append("g");
-  posTest
-    .append("rect")
-    .attr("height", 0.5 * em)
-    .attr("width", 0.5 * em)
-    .attr("x", 0)
-    .attr("y", (0.5 * em) / 4)
-    .attr("fill", "var(--sl-color-neutral-1000)");
-  posTest
-    .append("text")
-    .attr("x", 0.5 * 1.5 * em)
-    .attr("y", em / 2)
-    .attr("dominant-baseline", "middle")
-    .attr("fill", "var(--sl-color-neutral-1000)")
-    .text(
-      d3.select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`).html()
-    );
-
-  if (mapOutcomeVariableSelector.value == "positive_tests") {
-    var percentPosTest = legend.append("g");
-    percentPosTest.attr("transform", `translate(0, ${em})`);
-    percentPosTest
-      .append("line")
-      .attr("x1", 0)
-      .attr("x2", 0.5 * em)
-      .attr("y1", 0.5 * em)
-      .attr("y2", 0.5 * em)
-      .attr("stroke", secondaryColor);
-    percentPosTest
+  if (showInternalLabels) {
+    // Restore original legend position: top left, stacked vertically
+    var legend = svg.append("g").attr("class", "legend");
+    legend.attr("transform", `translate(${xScale.range()[0] + 0.5 * em}, 0)`);
+    var posTest = legend.append("g");
+    posTest
+      .append("rect")
+      .attr("height", 0.5 * em)
+      .attr("width", 0.5 * em)
+      .attr("x", 0)
+      .attr("y", (0.5 * em) / 4)
+      .attr("fill", barFill);
+    posTest
       .append("text")
       .attr("x", 0.5 * 1.5 * em)
       .attr("y", em / 2)
       .attr("dominant-baseline", "middle")
-      .attr("fill", secondaryColor)
-      .text("Percent Positive Tests");
+      .attr("fill", "var(--sl-color-neutral-1000)")
+      .text(
+        d3
+          .select(`sl-option[value="${mapOutcomeVariableSelector.value}"]`)
+          .html()
+      );
+
+    if (mapOutcomeVariableSelector.value == "positive_tests") {
+      var percentPosTest = legend.append("g");
+      percentPosTest.attr("transform", `translate(0, ${em})`);
+      percentPosTest
+        .append("line")
+        .attr("x1", 0)
+        .attr("x2", 0.5 * em)
+        .attr("y1", 0.5 * em)
+        .attr("y2", 0.5 * em)
+        .attr("stroke", secondaryColor);
+      percentPosTest
+        .append("text")
+        .attr("x", 0.5 * 1.5 * em)
+        .attr("y", em / 2)
+        .attr("dominant-baseline", "middle")
+        .attr("fill", secondaryColor)
+        .text("Percent Positive Tests");
+    }
   }
 
   tempLeft.remove();

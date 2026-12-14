@@ -14,17 +14,22 @@ import {
 import {
   buildWeeklyTimeline,
   getCombinedWeeklyDates,
+  getDateKey,
   getFirstFiniteDateFromSeries,
   getLastFiniteDateFromSeries,
   getNearestDateIndex,
   getNearestTimelineIndexFromVisualRatio,
   getTimeFrameStartDate,
   getTimelineVisualPositionFromIndex,
+  hasFiniteTimelineValue,
   toValidDate,
 } from "./utils/time_utils.js";
 import { getTimelineLayoutMetrics } from "./utils/timelineLayout_utils.js";
+import { call_data } from "./utils/dataProcessing_utils.js";
 
 const MONTH_CHANGE_WEEKS = 4;
+const SMALL_MULTIPLE_LINE_COLOR = "#1f77b4";
+const SMALL_MULTIPLE_LINE_WIDTH = 1;
 const SVG_MARGIN = { top: 10, right: 20, bottom: 0, left: 0 };
 const VALUE_COMPONENT_MIN_WIDTH = 28;
 const TREND_COLORS = {
@@ -104,6 +109,19 @@ function getValueOfInterest(
   return vals;
 }
 
+function getValueSeriesByType(featureData, allowImputations, population) {
+  return {
+    count: getValueOfInterest("count", featureData, allowImputations, population),
+    rate: getValueOfInterest("rate", featureData, allowImputations, population),
+    percentDifference: getValueOfInterest(
+      "percentDifference",
+      featureData,
+      allowImputations,
+      population,
+    ),
+  };
+}
+
 function getFeatureDisplayInfo(featureProperties, spatialResolution) {
   if (spatialResolution === "state") {
     return { id: featureProperties.id, name: featureProperties.id };
@@ -111,6 +129,11 @@ function getFeatureDisplayInfo(featureProperties, spatialResolution) {
 
   if (spatialResolution === "region") {
     return { id: featureProperties.Region, name: featureProperties.Region };
+  }
+
+  if (spatialResolution === "hsa") {
+    const id = featureProperties.id ?? featureProperties.HSA ?? "";
+    return { id, name: String(featureProperties.HSA ?? id).trim() };
   }
 
   if (spatialResolution === "county") {
@@ -144,6 +167,95 @@ function normalizeFeatureId(id) {
   return String(id).replaceAll("-", " ").replaceAll(" ", "_");
 }
 
+function getForecastSamples(featureData, allowImputations, population, valueType) {
+  const projected = featureData.projected || {};
+  if (!allowImputations && projected.imputed) return [];
+
+  const history = featureData.historical?.values || [];
+  const historyStart = getTimeFrameStartDate("historical", featureData);
+  const lastHistoryIndex = history.findLastIndex(hasFiniteTimelineValue);
+  const lastHistoryDate = lastHistoryIndex >= 0 && historyStart?.isValid()
+    ? historyStart.add(lastHistoryIndex, "week")
+    : null;
+
+  return Object.entries(projected.samples || {}).map(([name, sample]) => {
+    let previousValue = lastHistoryIndex >= 0 ? Number(history[lastHistoryIndex]) : null;
+    let previousDate = lastHistoryDate;
+    const points = (sample.dates || []).map((date, index) => {
+      const parsedDate = date ? toValidDate(date) : null;
+      const raw = sample.values?.[index];
+      const value = hasFiniteTimelineValue(raw) ? Number(raw) : null;
+      let displayed = value;
+      if (valueType === "rate") {
+        displayed = value !== null && Number(population) > 0
+          ? value / Number(population) * 1000
+          : null;
+      } else if (valueType === "percentDifference") {
+        displayed = value !== null && previousValue !== null && previousValue !== 0 &&
+          parsedDate && previousDate && dayjs(parsedDate).diff(previousDate, "day") === 7
+          ? (value - previousValue) / Math.abs(previousValue) * 100
+          : null;
+      }
+      previousValue = value;
+      previousDate = parsedDate ? dayjs(parsedDate) : null;
+      return { date: parsedDate, value: displayed };
+    }).filter((point) => point.date);
+    return { name, points };
+  }).filter((sample) => sample.points.some((point) => hasFiniteTimelineValue(point.value)));
+}
+
+function getMeanForecastPoints(samples) {
+  const byDate = new Map();
+
+  samples.forEach((sample) => sample.points.forEach((point) => {
+    const key = getDateKey(point.date);
+    if (!byDate.has(key)) byDate.set(key, { date: point.date, sum: 0, count: 0 });
+    if (hasFiniteTimelineValue(point.value)) {
+      const entry = byDate.get(key);
+      entry.sum += Number(point.value);
+      entry.count += 1;
+    }
+  }));
+
+  return Array.from(byDate.values(), ({ date, sum, count }) => ({
+    date,
+    value: count ? sum / count : null,
+  })).sort((a, b) => a.date - b.date);
+}
+
+function includeSampleDates(dates, seriesByType, forecastMean) {
+  const dateByKey = new Map(dates.map((date) => [getDateKey(date), date]));
+  forecastMean.forEach((point) => {
+    dateByKey.set(getDateKey(point.date), point.date);
+  });
+  const combinedDates = Array.from(dateByKey.values()).sort((a, b) => a - b);
+  const oldIndexByKey = new Map(dates.map((date, index) => [getDateKey(date), index]));
+  const aligned = Object.fromEntries(Object.entries(seriesByType).map(([type, values]) => [
+    type,
+    combinedDates.map((date) => {
+      const index = oldIndexByKey.get(getDateKey(date));
+      return index === undefined ? null : values?.[index] ?? null;
+    }),
+  ]));
+  return { dates: combinedDates, seriesByType: aligned };
+}
+
+function includeForecastMean(aligned, forecastMean, valueType, historicalEnd) {
+  const values = aligned.seriesByType[valueType];
+  if (!Array.isArray(values)) return;
+
+  const indexByDate = new Map(aligned.dates.map((date, index) => [getDateKey(date), index]));
+  forecastMean.forEach((point) => {
+    const index = indexByDate.get(getDateKey(point.date));
+    if (
+      index !== undefined &&
+      (!historicalEnd || dayjs(point.date).isAfter(historicalEnd, "day"))
+    ) {
+      values[index] = hasFiniteTimelineValue(point.value) ? Number(point.value) : null;
+    }
+  });
+}
+
 function applyResolvedMapControlState() {
   const state = resolveRespiratoryControlState(
     metadata,
@@ -170,17 +282,11 @@ async function getSpatialData() {
   const mapDataSourceSelector = mapPopulationSelector.value;
   const mapOutcomeSelector = mapOutcomeVariableSelector.value;
 
-  let regionData;
-
-  try {
-    regionData = await d3.json(
-      `/data/respiratory/${mapSpatialResolution}/${mapDiseaseSelected}?data_version=${metadata.data_version}&${parseInt(
-        Math.random() * 9999999999,
-      )}`,
-    );
-  } catch (error) {
-    return [];
-  }
+  let regionData = await call_data(
+    mapSpatialResolution,
+    mapDiseaseSelected,
+    metadata.data_version,
+  );
 
   if (!Array.isArray(regionData?.features)) {
     return [];
@@ -230,15 +336,35 @@ async function getSpatialData() {
     try {
       const featureData =
         feature.properties.data[mapDataSourceSelector][mapOutcomeSelector];
-      returnValue.data = getValueOfInterest(
-        valueTypeSwitch,
+      const valueSeriesByType = getValueSeriesByType(
         featureData,
         allowImputations,
         feature.properties.population,
       );
-      returnValue.dates = getCombinedWeeklyDates(featureData);
+      const dates = getCombinedWeeklyDates(featureData);
+      const samples = mapSpatialResolution === "hsa" && mapDiseaseSelected === "influenza"
+        ? getForecastSamples(
+            featureData, allowImputations, feature.properties.population, valueTypeSwitch,
+          )
+        : [];
+      const forecastMean = getMeanForecastPoints(samples);
+      const aligned = samples.length
+        ? includeSampleDates(dates, valueSeriesByType, forecastMean)
+        : { dates, seriesByType: valueSeriesByType };
+      const historicalStart = getTimeFrameStartDate("historical", featureData);
+      const historicalLength = featureData.historical?.values?.length || 0;
+      const historicalEnd = historicalStart?.isValid() && historicalLength
+        ? historicalStart.add(historicalLength - 1, "week")
+        : null;
+      includeForecastMean(aligned, forecastMean, valueTypeSwitch, historicalEnd);
+      returnValue.data = aligned.seriesByType[valueTypeSwitch] || [];
+      returnValue.valueSeriesByType = aligned.seriesByType;
+      returnValue.dates = aligned.dates;
+      returnValue.samples = samples;
+      returnValue.forecastMean = forecastMean;
     } catch (error) {
       returnValue.data = [];
+      returnValue.valueSeriesByType = {};
       returnValue.dates = [];
     }
 
@@ -282,11 +408,21 @@ function getDataItemVariableData(dataItem) {
 }
 
 function getFirstFiniteDate(dataItem) {
-  return getFirstFiniteDateFromSeries(dataItem?.dates, dataItem?.data);
+  const dates = [getFirstFiniteDateFromSeries(dataItem?.dates, dataItem?.data)];
+  (dataItem?.forecastMean || []).forEach((point) => {
+    if (hasFiniteTimelineValue(point.value)) dates.push(point.date);
+  });
+  const valid = dates.filter(Boolean);
+  return valid.length ? new Date(Math.min(...valid.map(Number))) : null;
 }
 
 function getLastFiniteDate(dataItem) {
-  return getLastFiniteDateFromSeries(dataItem?.dates, dataItem?.data);
+  const dates = [getLastFiniteDateFromSeries(dataItem?.dates, dataItem?.data)];
+  (dataItem?.forecastMean || []).forEach((point) => {
+    if (hasFiniteTimelineValue(point.value)) dates.push(point.date);
+  });
+  const valid = dates.filter(Boolean);
+  return valid.length ? new Date(Math.max(...valid.map(Number))) : null;
 }
 
 function getHistoricalEndDate(dataItem) {
@@ -312,15 +448,20 @@ function getTimelineBaseDataItem(dataBySpace) {
 }
 
 function getDataDrivenTimelineDates(dataBySpace) {
-  const validData = (Array.isArray(dataBySpace) ? dataBySpace : []).filter(
-    (dataItem) => getFirstFiniteDate(dataItem) && getLastFiniteDate(dataItem),
-  );
+  const ranges = (Array.isArray(dataBySpace) ? dataBySpace : [])
+    .map((dataItem) => ({
+      dataItem,
+      first: getFirstFiniteDate(dataItem),
+      last: getLastFiniteDate(dataItem),
+    }))
+    .filter(({ first, last }) => first && last);
+  const validData = ranges.map(({ dataItem }) => dataItem);
   const baseDataItem = getTimelineBaseDataItem(validData);
 
   if (!baseDataItem) return [];
 
-  const firstDates = validData.map(getFirstFiniteDate).filter(Boolean);
-  const lastDates = validData.map(getLastFiniteDate).filter(Boolean);
+  const firstDates = ranges.map(({ first }) => first);
+  const lastDates = ranges.map(({ last }) => last);
   const dataStart = firstDates.length
     ? new Date(Math.max(...firstDates.map(Number)))
     : null;
@@ -332,15 +473,24 @@ function getDataDrivenTimelineDates(dataBySpace) {
       ...(requestedStart ? [requestedStart] : []).concat(dataStart || []),
     ),
   );
+  const hasSamples = validData.some((item) => item.samples?.length);
   const timelineEnd = lastDates.length
-    ? new Date(Math.min(...lastDates.map(Number)))
+    ? new Date((hasSamples ? Math.max : Math.min)(...lastDates.map(Number)))
     : null;
 
   if (!timelineStart || !timelineEnd || timelineStart > timelineEnd) {
     return [];
   }
 
-  return baseDataItem.dates
+  const timelineDates = hasSamples
+    ? Array.from(new Map(
+        validData.flatMap((item) => item.dates || [])
+          .filter(Boolean)
+          .map((date) => [getDateKey(date), date]),
+      ).values()).sort((a, b) => a - b)
+    : baseDataItem.dates;
+
+  return timelineDates
     .map(toValidDate)
     .filter((date) => date && date >= timelineStart && date <= timelineEnd);
 }
@@ -361,6 +511,23 @@ function getDefaultTimelineResetDate(dates) {
   return dates[Math.max(0, dates.length - 4)];
 }
 
+function getFirstSampleForecastDate(dataBySpace, splitDate) {
+  let firstDate = null;
+  (dataBySpace || []).forEach((item) => {
+    (item.forecastMean || []).forEach((point) => {
+      const date = point?.date ? toValidDate(point.date) : null;
+      if (
+        date &&
+        dayjs(date).isAfter(splitDate, "day") &&
+        (!firstDate || date < firstDate)
+      ) {
+        firstDate = date;
+      }
+    });
+  });
+  return firstDate;
+}
+
 function syncRespiratoryTimelineWithSmallMultiples(
   dataBySpace,
   { resetToCurrentDate = true } = {},
@@ -370,11 +537,15 @@ function syncRespiratoryTimelineWithSmallMultiples(
   if (!dates.length) return;
 
   const splitDate = getDataDrivenTimelineSplitDate(dataBySpace);
+  const hasSamples = dataBySpace.some((item) => item.samples?.length);
+  const firstSampleDate = resetToCurrentDate && hasSamples
+    ? getFirstSampleForecastDate(dataBySpace, splitDate)
+    : null;
   const timelineConfig = {
     dates,
     splitDate,
     preferredDate: resetToCurrentDate
-      ? getDefaultTimelineResetDate(dates)
+      ? firstSampleDate || getDefaultTimelineResetDate(dates)
       : window.respiratoryAnimationDate || splitDate,
   };
 
@@ -389,6 +560,16 @@ function syncRespiratoryTimelineWithSmallMultiples(
 }
 
 function redrawLatestSmallMultiples() {
+  drawingSmallMultiples(latestSmallMultipleData);
+}
+
+function isValueSortSelected() {
+  const sortValue = document.getElementById("sortSelecter")?.value || "";
+  return sortValue.startsWith("value-") || sortValue.startsWith("change-");
+}
+
+function sortAndRedrawLatestSmallMultiples() {
+  latestSmallMultipleData = returnSortedData(latestSmallMultipleData);
   drawingSmallMultiples(latestSmallMultipleData);
 }
 
@@ -430,7 +611,10 @@ function getYDomain(values) {
 
 function getSharedYDomain(dataBySpace) {
   return getYDomain(
-    dataBySpace.flatMap((data) => (Array.isArray(data.data) ? data.data : [])),
+    dataBySpace.flatMap((data) => [
+      ...(Array.isArray(data.data) ? data.data : []),
+      ...(data.forecastMean || []).map((point) => point.value),
+    ]),
   );
 }
 
@@ -461,10 +645,18 @@ function getCurrentDataIndex(
     window.respiratoryAnimationDate ||
     window.respiratoryTimelineCurrentDate ||
     window.currentDate,
+  requireExactDate = false,
 ) {
   const timelineDates = Array.isArray(dates) ? dates : [];
 
   if (!timelineDates.length || !dataLength) return 0;
+
+  if (requireExactDate) {
+    const targetKey = getDateKey(targetDate);
+    return timelineDates.findIndex((date, index) =>
+      index < dataLength && getDateKey(date) === targetKey,
+    );
+  }
 
   return Math.min(
     getNearestDateIndex(timelineDates, targetDate),
@@ -472,34 +664,65 @@ function getCurrentDataIndex(
   );
 }
 
-function getMonthChangeRate(processed, index) {
+function getComparisonOffset(valueType) {
+  return valueType === "percentDifference" ? 1 : MONTH_CHANGE_WEEKS;
+}
+
+function getSecondaryIndicatorValue(processed, index, dates, requireExactDates = false) {
+  const valueType = document.getElementById("map-type-switch")?.value || "count";
+  const previousIndex = index - getComparisonOffset(valueType);
   const currentValue = processed[index]?.y;
-  const previousValue = processed[index - MONTH_CHANGE_WEEKS]?.y;
+  const previousValue = processed[previousIndex]?.y;
 
   if (!Number.isFinite(currentValue) || !Number.isFinite(previousValue)) {
     return null;
   }
 
-  if (previousValue === 0) {
+  if (
+    requireExactDates &&
+    (!dates[index] || !dates[previousIndex] ||
+      dayjs(dates[index]).diff(dayjs(dates[previousIndex]), "day") !==
+        getComparisonOffset(valueType) * 7)
+  ) {
     return null;
   }
 
-  return ((currentValue - previousValue) / Math.abs(previousValue)) * 100;
+  if (valueType === "count") {
+    if (previousValue === 0) {
+      return null;
+    }
+
+    return ((currentValue - previousValue) / Math.abs(previousValue)) * 100;
+  }
+
+  return currentValue - previousValue;
 }
 
-function getMonthChangeColor(changeRate) {
-  if (!Number.isFinite(changeRate)) return TREND_COLORS.neutral;
-  if (changeRate > 0) return TREND_COLORS.increasing;
-  if (changeRate < 0) return TREND_COLORS.decreasing;
+function getSecondaryIndicatorColor(indicatorValue) {
+  if (!Number.isFinite(indicatorValue)) return TREND_COLORS.neutral;
+  if (indicatorValue > 0) return TREND_COLORS.increasing;
+  if (indicatorValue < 0) return TREND_COLORS.decreasing;
   return TREND_COLORS.neutral;
 }
 
-function formatMonthChangeRate(changeRate) {
-  if (!Number.isFinite(changeRate)) return "N/A";
+function formatSecondaryIndicatorValue(indicatorValue) {
+  if (!Number.isFinite(indicatorValue)) return "N/A";
 
-  const absRate = Math.abs(changeRate);
-  const decimals = absRate >= 100 ? 0 : 1;
-  return `${changeRate > 0 ? "+" : ""}${changeRate.toFixed(decimals)}%`;
+  const valueType = document.getElementById("map-type-switch")?.value || "count";
+  const absValue = Math.abs(indicatorValue);
+
+  if (valueType === "count") {
+    const decimals = absValue >= 100 ? 0 : 1;
+    return `${indicatorValue > 0 ? "+" : ""}${indicatorValue.toFixed(decimals)}%`;
+  }
+
+  if (valueType === "percentDifference") {
+    const decimals = absValue >= 100 ? 0 : 1;
+    return `${indicatorValue > 0 ? "+" : ""}${indicatorValue.toFixed(decimals)}ppt`;
+  }
+
+  const decimals = absValue >= 10 ? 1 : 2;
+  return `${indicatorValue > 0 ? "+" : ""}${indicatorValue.toFixed(decimals)}`;
 }
 
 function formatCurrentValue(value) {
@@ -521,27 +744,32 @@ function formatCurrentValue(value) {
   return value.toLocaleString(undefined, { maximumFractionDigits: 0 });
 }
 
-function buildIndicatorData(processed, dates, line, x, y) {
-  const monthChangeRates = processed.map((_, index) =>
-    getMonthChangeRate(processed, index),
+function buildIndicatorData(processed, dates, line, x, y, requireExactDates = false) {
+  const secondaryIndicatorValues = processed.map((_, index) =>
+    getSecondaryIndicatorValue(processed, index, dates, requireExactDates),
   );
 
   return {
     dates,
+    requireExactDates,
     points: processed.map((d, index) => ({
       x: x(index),
       y: Number.isFinite(d.y) ? y(d.y) : null,
     })),
-    monthChangeRates,
-    monthChangeColors: monthChangeRates.map(getMonthChangeColor),
-    monthChangeLabels: monthChangeRates.map(formatMonthChangeRate),
+    monthChangeRates: secondaryIndicatorValues,
+    monthChangeColors: secondaryIndicatorValues.map(getSecondaryIndicatorColor),
+    monthChangeLabels: secondaryIndicatorValues.map(
+      formatSecondaryIndicatorValue,
+    ),
     currentValueLabels: processed.map((d) => formatCurrentValue(d.y)),
     tailPaths: processed.map((_, index) => {
-      const tail = processed
-        .slice(Math.max(0, index - MONTH_CHANGE_WEEKS), index + 1)
-        .filter((d) => d.y !== null && !Number.isNaN(d.y));
+      const tailWindow = processed.slice(Math.max(0, index - MONTH_CHANGE_WEEKS), index + 1);
+      const tail = requireExactDates
+        ? tailWindow
+        : tailWindow.filter((d) => d.y !== null && !Number.isNaN(d.y));
+      const finiteCount = tail.filter((d) => Number.isFinite(d.y)).length;
 
-      return tail.length >= 2 ? line(tail) : null;
+      return finiteCount >= 2 ? line(tail) : null;
     }),
   };
 }
@@ -559,6 +787,7 @@ function updateSmallMultipleDateDots(
       dotData.dates,
       dotData.points.length,
       targetDate,
+      dotData.requireExactDates,
     );
 
     const point = dotData.points[currentDataIndex];
@@ -568,10 +797,10 @@ function updateSmallMultipleDateDots(
       dotData.currentValueLabels[currentDataIndex] || "N/A";
 
     d3.select(this)
-      .attr("cx", point.x)
-      .attr("cy", Number.isFinite(point.y) ? point.y : 0)
+      .attr("cx", point?.x ?? 0)
+      .attr("cy", Number.isFinite(point?.y) ? point.y : 0)
       .attr("fill", color)
-      .attr("display", Number.isFinite(point.y) ? "initial" : "none");
+      .attr("display", Number.isFinite(point?.y) ? "initial" : "none");
 
     const parent = d3.select(this.parentNode);
 
@@ -592,6 +821,11 @@ function updateSmallMultipleDateDots(
 
 window.updateRespiratorySmallMultipleDots = updateSmallMultipleDateDots;
 document.addEventListener("respiratory-time-change", (event) => {
+  if (isValueSortSelected()) {
+    sortAndRedrawLatestSmallMultiples();
+    return;
+  }
+
   updateSmallMultipleDateDots(
     event.detail?.date ||
       window.respiratoryTimelineCurrentDate ||
@@ -737,9 +971,10 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
   }
 
   const processed = data.data.map((d, i) => ({ x: i, y: d }));
-  const finiteValues = processed
-    .map((d) => d.y)
-    .filter((value) => Number.isFinite(value));
+  const finiteValues = [
+    ...processed.map((d) => d.y),
+    ...(data.forecastMean || []).map((point) => point.value),
+  ].filter((value) => Number.isFinite(value));
 
   if (!finiteValues.length) {
     svg.style("background-color", "gray");
@@ -755,10 +990,27 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
     .scaleLinear()
     .domain([0, processed.length - 1])
     .range([chartX, chartX + chartWidth]);
-  const xPosition = (index) => {
+  const sharedTimeline = data.samples?.length && window.respiratoryTimelineDates?.length
+    ? window.respiratoryTimelineDates
+    : null;
+  const sharedIndexByDate = sharedTimeline
+    ? new Map(sharedTimeline.map((date, index) => [getDateKey(date), index]))
+    : null;
+  const calculateXPosition = (index) => {
     if (!data.dates?.length || data.dates.length !== processed.length) {
       return x(index);
     }
+
+    const sharedIndex = sharedIndexByDate?.get(getDateKey(data.dates[index]));
+    if (sharedIndex !== undefined) {
+      return getTimelineVisualPositionFromIndex(
+        sharedTimeline,
+        sharedIndex,
+        window.respiratoryTimelineCurrentDate || window.currentDate,
+        chartWidth,
+      ) + chartX;
+    }
+    if (sharedTimeline) return NaN;
 
     return getTimelineVisualPositionFromIndex(
       data.dates,
@@ -766,6 +1018,14 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
       window.respiratoryTimelineCurrentDate || window.currentDate,
       chartWidth,
     ) + chartX;
+  };
+  // The main line, dots and recent-trend paths reuse the same weekly positions.
+  const xPositionCache = new Map();
+  const xPosition = (index) => {
+    if (!xPositionCache.has(index)) {
+      xPositionCache.set(index, calculateXPosition(index));
+    }
+    return xPositionCache.get(index);
   };
 
   const yDomain = sharedYDomain || getYDomain(finiteValues);
@@ -778,7 +1038,7 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
 
   const line = d3
     .line()
-    .defined((d) => d.y !== null && !isNaN(d.y))
+    .defined((d) => d.y !== null && !isNaN(d.y) && Number.isFinite(xPosition(d.x)))
     .x((d) => xPosition(d.x))
     .y((d) => y(d.y));
 
@@ -786,8 +1046,8 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
     .append("path")
     .datum(processed)
     .attr("fill", "none")
-    .attr("stroke", "#1f77b4")
-    .attr("stroke-width", 1)
+    .attr("stroke", SMALL_MULTIPLE_LINE_COLOR)
+    .attr("stroke-width", SMALL_MULTIPLE_LINE_WIDTH)
     .attr("d", line);
 
   const indicatorData = buildIndicatorData(
@@ -796,6 +1056,7 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
     line,
     xPosition,
     y,
+    Boolean(data.samples?.length),
   );
   const currentDataIndex = getCurrentDataIndex(
     data.dates,
@@ -803,6 +1064,7 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
     window.respiratoryAnimationDate ||
       window.respiratoryTimelineCurrentDate ||
       window.currentDate,
+    Boolean(data.samples?.length),
   );
   const currentPoint = indicatorData.points[currentDataIndex];
   const currentColor =
@@ -831,12 +1093,12 @@ function drawingSmallMultipleUnit(svg, data, sharedYDomain = null) {
     .append("circle")
     .datum(indicatorData)
     .attr("class", "small-multiple-current-date-dot")
-    .attr("cx", currentPoint.x)
-    .attr("cy", Number.isFinite(currentPoint.y) ? currentPoint.y : 0)
+    .attr("cx", currentPoint?.x ?? 0)
+    .attr("cy", Number.isFinite(currentPoint?.y) ? currentPoint.y : 0)
     .attr("r", 3)
     .attr("stroke", "black")
     .attr("fill", currentColor)
-    .attr("display", Number.isFinite(currentPoint.y) ? "initial" : "none");
+    .attr("display", Number.isFinite(currentPoint?.y) ? "initial" : "none");
 
   const valueComponent = svg
     .append("g")
